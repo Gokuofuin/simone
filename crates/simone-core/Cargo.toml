@@ -1,0 +1,23 @@
+[package]
+name = "simone-core"
+description = "Shared plumbing: paths, the guard that keeps game data out of the source tree, logging."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+tracing-subscriber.workspace = true
+
+[features]
+# Lets `SIMONE_LOG` enable debug and trace output.
+diagnostics = []
+# Writes the PGO profile by hand at the end of the process and every 60 s
+# (`pgo.rs`). Only together with `-C profile-generate`. See docs/build-options.md.
+pgo-dump = []
+
+[lints]
+workspace = true

@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+
+
+# Local agent rules, never in the repository
+AGENTS.local.md
+CLAUDE.local.md

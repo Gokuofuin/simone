@@ -1,0 +1,56 @@
+[package]
+name = "simone"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+simone-core.workspace = true
+simone-pe.workspace = true
+simone-loader.workspace = true
+simone-hle.workspace = true
+simone-shader = { workspace = true, features = ["host"] }
+simone-game.workspace = true
+# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+simone-gpu.workspace = true
+# Optional global allocator (feature `mimalloc`).
+mimalloc = { workspace = true, optional = true }
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+simone-tracy.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "simone-core/diagnostics",
+    "simone-gpu/diagnostics",
+    "simone-hle/diagnostics",
+    "simone-loader/diagnostics",
+    "simone-shader/diagnostics",
+]
+# A Tracy profiler client (`simone-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["simone-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`simone-gpu` `aftermath.rs`, `SIMONE_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["simone-hle/aftermath"]
+# mimalloc as the global allocator (default off). Per-thread heaps keep the
+# worker and recording threads from queueing on the system heap's locks.
+# See docs/build-options.md.
+mimalloc = ["dep:mimalloc"]
+# Instrumented-build helper: writes the PGO profile at the end of the process
+# and every 60 s. Only together with `-C profile-generate`.
+pgo-dump = ["simone-core/pgo-dump"]
+
+[lints]
+workspace = true
