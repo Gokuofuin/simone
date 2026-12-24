@@ -51,6 +51,754 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// Audio health: counters, and one log line a minute.
+
+/// Counters of our audio paths and one INFO line a minute, in every build,
+/// while audio runs. A session log then shows whether audio was late:
+/// decoder commands the title asked for before they had run, output rings
+/// that ran empty, decoder threads that got a processor late, reverb blocks
+/// that the title submitted late. All are relaxed atomics; nothing here
+/// takes a lock, and a count is one `lock add`.
+pub(crate) mod health {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    /// A sum since the last line.
+    pub(crate) struct Sum(AtomicU64);
+
+    impl Sum {
+        pub(crate) const fn new() -> Self {
+            Sum(AtomicU64::new(0))
+        }
+
+        pub(crate) fn add(&self, n: u64) {
+            self.0.fetch_add(n, Relaxed);
+        }
+
+        pub(crate) fn take(&self) -> u64 {
+            self.0.swap(0, Relaxed)
+        }
+    }
+
+    /// The largest value since the last line.
+    pub(crate) struct Peak(AtomicU64);
+
+    impl Peak {
+        pub(crate) const fn new() -> Self {
+            Peak(AtomicU64::new(0))
+        }
+
+        pub(crate) fn note(&self, n: u64) {
+            self.0.fetch_max(n, Relaxed);
+        }
+
+        pub(crate) fn take(&self) -> u64 {
+            self.0.swap(0, Relaxed)
+        }
+    }
+
+    // The Opus decoder (`apu.rs`).
+    /// Commands run, and those of them that decoded or converted a packet.
+    pub(crate) static OPUS_COMMANDS: Sum = Sum::new();
+    pub(crate) static OPUS_PACKETS: Sum = Sum::new();
+    /// Time in packet commands: all of it, and the longest one.
+    pub(crate) static OPUS_DECODE_US: Sum = Sum::new();
+    pub(crate) static OPUS_DECODE_MAX_US: Peak = Peak::new();
+    /// The longest time from a command queued to its result ready.
+    pub(crate) static OPUS_WAIT_MAX_US: Peak = Peak::new();
+    /// The most commands handed to decoder threads and not yet run.
+    pub(crate) static OPUS_PENDING_MAX: Peak = Peak::new();
+    /// Dequeues that found the oldest command still not run: a late decode.
+    pub(crate) static OPUS_LATE: Sum = Sum::new();
+    /// Commands refused because their stream's queue was full.
+    pub(crate) static OPUS_FULL: Sum = Sum::new();
+    /// The decoder threads commands run on; 0: on the title's thread.
+    pub(crate) static OPUS_THREADS: AtomicU64 = AtomicU64::new(0);
+
+    // The XMA decoder (this file).
+    /// Passes over the voices, the time in them, those of 4 ms or more, the
+    /// longest, and the most voices one pass saw enabled.
+    pub(crate) static XMA_PASSES: Sum = Sum::new();
+    pub(crate) static XMA_BUSY_US: Sum = Sum::new();
+    pub(crate) static XMA_SLOW: Sum = Sum::new();
+    pub(crate) static XMA_PASS_MAX_US: Peak = Peak::new();
+    pub(crate) static XMA_VOICES_MAX: Peak = Peak::new();
+    /// From a wake asked to the decoder's next pass: those over
+    /// [`XMA_WAKE_LATE_US`], and the longest.
+    pub(crate) static XMA_WAKE_LATE: Sum = Sum::new();
+    pub(crate) static XMA_WAKE_MAX_US: Peak = Peak::new();
+    /// The title's reads of output blocks, and those that left a ring empty
+    /// with input still to decode: the decoder was behind the mixer.
+    pub(crate) static XMA_TAKES: Sum = Sum::new();
+    pub(crate) static XMA_DRY: Sum = Sum::new();
+
+    // The reverb (`dsp.rs`).
+    /// Blocks computed, the time in them and the longest one.
+    pub(crate) static DSP_BLOCKS: Sum = Sum::new();
+    pub(crate) static DSP_BUSY_US: Sum = Sum::new();
+    pub(crate) static DSP_MAX_US: Peak = Peak::new();
+    /// Blocks that took 10 ms or more (half a block of 1024 frames): the
+    /// thread lost its processor in the middle of one.
+    pub(crate) static DSP_SLOW: Sum = Sum::new();
+    /// The longest impulse response convolved, in partitions of a block.
+    pub(crate) static DSP_PARTITIONS_MAX: Peak = Peak::new();
+    /// The reverb streams active now (not started again with a line).
+    pub(crate) static DSP_STREAMS: AtomicU64 = AtomicU64::new(0);
+    /// Submits that came more than a block and a half after the stream's
+    /// one before (the title's audio thread ran late), and the longest such
+    /// gap.
+    pub(crate) static DSP_LATE: Sum = Sum::new();
+    pub(crate) static DSP_GAP_MAX_US: Peak = Peak::new();
+
+    /// Coprocessor messages lost to a full queue.
+    pub(crate) static ACP_DROPPED: Sum = Sum::new();
+
+    /// A wake the XMA decoder answers later than this counts as late: two
+    /// of the 2.7 ms output blocks.
+    pub(crate) const XMA_WAKE_LATE_US: u64 = 5_000;
+
+    /// When the XMA decoder was asked to wake and has not yet run; 0: not
+    /// asked.
+    static XMA_WAKE_AT: AtomicU64 = AtomicU64::new(0);
+
+    static START: OnceLock<Instant> = OnceLock::new();
+
+    /// Microseconds on our own clock; never 0.
+    pub(crate) fn now_us() -> u64 {
+        START.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
+    }
+
+    /// The XMA decoder is asked to run (by the title's mixer, mostly).
+    pub(crate) fn xma_wake_asked() {
+        if XMA_WAKE_AT.load(Relaxed) == 0 {
+            let _ = XMA_WAKE_AT.compare_exchange(0, now_us(), Relaxed, Relaxed);
+        }
+    }
+
+    /// The XMA decoder starts a pass.
+    pub(crate) fn xma_pass_starts() {
+        let asked = XMA_WAKE_AT.swap(0, Relaxed);
+        if asked != 0 {
+            let waited = now_us().saturating_sub(asked);
+            XMA_WAKE_MAX_US.note(waited);
+            XMA_WAKE_LATE.add(u64::from(waited > XMA_WAKE_LATE_US));
+        }
+    }
+
+    /// The XMA decoder ended a pass of `us` over `voices` enabled voices.
+    pub(crate) fn xma_pass(us: u64, voices: u64) {
+        XMA_PASSES.add(1);
+        XMA_BUSY_US.add(us);
+        XMA_PASS_MAX_US.note(us);
+        XMA_SLOW.add(u64::from(us >= 4_000));
+        XMA_VOICES_MAX.note(voices);
+    }
+
+    /// What the counters held when a line was due.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Minute {
+        pub opus_threads: u64,
+        pub opus_commands: u64,
+        pub opus_packets: u64,
+        pub opus_decode_us: u64,
+        pub opus_decode_max_us: u64,
+        pub opus_wait_max_us: u64,
+        pub opus_pending_max: u64,
+        pub opus_late: u64,
+        pub opus_full: u64,
+        pub xma_passes: u64,
+        pub xma_busy_us: u64,
+        pub xma_slow: u64,
+        pub xma_pass_max_us: u64,
+        pub xma_voices_max: u64,
+        pub xma_wake_late: u64,
+        pub xma_wake_max_us: u64,
+        pub xma_takes: u64,
+        pub xma_dry: u64,
+        pub dsp_streams: u64,
+        pub dsp_blocks: u64,
+        pub dsp_busy_us: u64,
+        pub dsp_max_us: u64,
+        pub dsp_slow: u64,
+        pub dsp_partitions_max: u64,
+        pub dsp_late: u64,
+        pub dsp_gap_max_us: u64,
+        pub acp_dropped: u64,
+    }
+
+    impl Minute {
+        /// Reads every counter and starts it again.
+        fn take() -> Minute {
+            Minute {
+                opus_threads: OPUS_THREADS.load(Relaxed),
+                opus_commands: OPUS_COMMANDS.take(),
+                opus_packets: OPUS_PACKETS.take(),
+                opus_decode_us: OPUS_DECODE_US.take(),
+                opus_decode_max_us: OPUS_DECODE_MAX_US.take(),
+                opus_wait_max_us: OPUS_WAIT_MAX_US.take(),
+                opus_pending_max: OPUS_PENDING_MAX.take(),
+                opus_late: OPUS_LATE.take(),
+                opus_full: OPUS_FULL.take(),
+                xma_passes: XMA_PASSES.take(),
+                xma_busy_us: XMA_BUSY_US.take(),
+                xma_slow: XMA_SLOW.take(),
+                xma_pass_max_us: XMA_PASS_MAX_US.take(),
+                xma_voices_max: XMA_VOICES_MAX.take(),
+                xma_wake_late: XMA_WAKE_LATE.take(),
+                xma_wake_max_us: XMA_WAKE_MAX_US.take(),
+                xma_takes: XMA_TAKES.take(),
+                xma_dry: XMA_DRY.take(),
+                dsp_streams: DSP_STREAMS.load(Relaxed),
+                dsp_blocks: DSP_BLOCKS.take(),
+                dsp_busy_us: DSP_BUSY_US.take(),
+                dsp_max_us: DSP_MAX_US.take(),
+                dsp_slow: DSP_SLOW.take(),
+                dsp_partitions_max: DSP_PARTITIONS_MAX.take(),
+                dsp_late: DSP_LATE.take(),
+                dsp_gap_max_us: DSP_GAP_MAX_US.take(),
+                acp_dropped: ACP_DROPPED.take(),
+            }
+        }
+
+        /// No sound work at all (the decoder's idle passes are not work):
+        /// no line then.
+        pub(crate) fn idle(&self) -> bool {
+            self.opus_commands == 0
+                && self.opus_full == 0
+                && self.xma_voices_max == 0
+                && self.xma_takes == 0
+                && self.dsp_blocks == 0
+                && self.acp_dropped == 0
+        }
+
+        fn log(&self) {
+            tracing::info!(
+                opus_threads = self.opus_threads,
+                opus_commands = self.opus_commands,
+                opus_packets = self.opus_packets,
+                opus_decode_ms = self.opus_decode_us / 1000,
+                opus_decode_max_us = self.opus_decode_max_us,
+                opus_wait_max_us = self.opus_wait_max_us,
+                opus_pending_max = self.opus_pending_max,
+                opus_late = self.opus_late,
+                opus_queue_full = self.opus_full,
+                xma_passes = self.xma_passes,
+                xma_busy_ms = self.xma_busy_us / 1000,
+                xma_slow_passes = self.xma_slow,
+                xma_pass_max_us = self.xma_pass_max_us,
+                xma_voices_max = self.xma_voices_max,
+                xma_wake_late = self.xma_wake_late,
+                xma_wake_max_us = self.xma_wake_max_us,
+                xma_takes = self.xma_takes,
+                xma_rings_dry = self.xma_dry,
+                reverb_streams = self.dsp_streams,
+                reverb_blocks = self.dsp_blocks,
+                reverb_busy_ms = self.dsp_busy_us / 1000,
+                reverb_max_us = self.dsp_max_us,
+                reverb_slow_blocks = self.dsp_slow,
+                reverb_partitions_max = self.dsp_partitions_max,
+                reverb_late = self.dsp_late,
+                reverb_gap_max_ms = self.dsp_gap_max_us / 1000,
+                messages_dropped = self.acp_dropped,
+                "audio, last minute"
+            );
+        }
+    }
+
+    /// One line each minute.
+    pub(crate) const PERIOD_US: u64 = 60_000_000;
+    /// A thread of the title writes the line only when no thread of ours
+    /// did for this long past its time: a log write is not work for a
+    /// thread with a deadline.
+    pub(crate) const TITLE_GRACE_US: u64 = 5_000_000;
+
+    /// When the next line is due; 0: no audio call yet.
+    static DUE: AtomicU64 = AtomicU64::new(0);
+
+    /// Whether the caller is to write the line now: `now` is `grace` past
+    /// the time in `due`, and this caller is the one that moved it on. The
+    /// first call only starts the first period.
+    pub(crate) fn due(due: &AtomicU64, now: u64, grace: u64) -> bool {
+        let at = due.load(Relaxed);
+        if at == 0 {
+            let _ = due.compare_exchange(0, now + PERIOD_US, Relaxed, Relaxed);
+            return false;
+        }
+        now >= at.saturating_add(grace)
+            && due
+                .compare_exchange(at, now + PERIOD_US, Relaxed, Relaxed)
+                .is_ok()
+    }
+
+    fn line(grace: u64) {
+        if due(&DUE, now_us(), grace) {
+            let minute = Minute::take();
+            if !minute.idle() {
+                minute.log();
+            }
+        }
+    }
+
+    /// Called often on audio threads of ours: writes the line when due.
+    pub(crate) fn tick() {
+        line(0);
+    }
+
+    /// Called on audio threads of the title: see [`TITLE_GRACE_US`].
+    pub(crate) fn tick_on_title_thread() {
+        line(TITLE_GRACE_US);
+    }
+}
+
+// Thread set-up shared by our audio threads and the title's.
+
+/// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// `SIMONE_AUDIO_FTZ`: on unless an off word (`0`, `off`, `false`, `no`).
+fn parse_audio_ftz(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn audio_ftz() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_audio_ftz(std::env::var("SIMONE_AUDIO_FTZ").ok().as_deref());
+        tracing::info!(
+            on,
+            "audio: our decoder threads and the reverb flush denormal floats to zero \
+             (SIMONE_AUDIO_FTZ; the title's own code is left as it is)"
+        );
+        on
+    })
+}
+
+/// Called first thing on an audio thread of ours (the XMA decoder here, the
+/// Opus decoders of `super::apu`), never on a title thread: sets FTZ and DAZ
+/// for this thread unless `SIMONE_AUDIO_FTZ` is off. A decaying tail (a
+/// filter's or a resampler's state going toward zero) reaches denormal
+/// floats, which the processor computes at many times the cost, so the
+/// threads' load grew over a session with nothing more to hear. Flushed,
+/// such a value is 0: some 1e-38 of full scale, far under what 24 bits can
+/// carry.
+pub(crate) fn flush_denormals_on_this_thread() {
+    if audio_ftz() {
+        set_mxcsr(mxcsr() | FTZ_DAZ);
+    }
+}
+
+/// FTZ and DAZ for a stretch of our own code on a thread of the title (the
+/// reverb of `super::dsp`): set by [`flush_denormals_here`], and the
+/// thread's own MXCSR is back when this is dropped, before the title's code
+/// runs again.
+pub(crate) struct DenormalsFlushed(u32);
+
+impl Drop for DenormalsFlushed {
+    fn drop(&mut self) {
+        set_mxcsr(self.0);
+    }
+}
+
+/// See [`DenormalsFlushed`]; `None` with `SIMONE_AUDIO_FTZ` off, or when
+/// the thread flushes already.
+pub(crate) fn flush_denormals_here() -> Option<DenormalsFlushed> {
+    if !audio_ftz() {
+        return None;
+    }
+    let before = mxcsr();
+    (before & FTZ_DAZ != FTZ_DAZ).then(|| {
+        set_mxcsr(before | FTZ_DAZ);
+        DenormalsFlushed(before)
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn mxcsr() -> u32 {
+    let mut value = 0u32;
+    // SAFETY: stores this thread's MXCSR into a local.
+    unsafe {
+        std::arch::asm!(
+            "stmxcsr [{}]",
+            in(reg) std::ptr::addr_of_mut!(value),
+            options(nostack, preserves_flags)
+        )
+    };
+    value
+}
+
+#[cfg(target_arch = "x86_64")]
+fn set_mxcsr(value: u32) {
+    // SAFETY: loads this thread's MXCSR from a local; the callers change
+    // only the FTZ and DAZ bits (or put back a value read before), so no
+    // exception is unmasked.
+    unsafe {
+        std::arch::asm!(
+            "ldmxcsr [{}]",
+            in(reg) std::ptr::addr_of!(value),
+            options(nostack, preserves_flags, readonly)
+        )
+    };
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn mxcsr() -> u32 {
+    0
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn set_mxcsr(_value: u32) {}
+
+/// `SIMONE_AUDIO_PRIORITY=<-2..2>`: the priority a thread of the title gets
+/// when it does audio work with a deadline here and runs below it (not
+/// given: 2, highest); `0` leaves the title's threads alone.
+fn parse_audio_priority(value: Option<&str>) -> i32 {
+    value
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map_or(2, |p| p.clamp(-2, 2))
+}
+
+/// The threads of the title [`mark_audio_thread`] raises at most: a title
+/// that sends audio commands from its general job threads must not get
+/// them all raised.
+const MARKED_THREADS: u32 = 4;
+
+/// What to do with a title thread seen doing audio work for the first time:
+/// `Some(priority)` to set, or `None` to leave it. Never lowers a thread
+/// (the title's mixer may be time critical already), and raises at most
+/// [`MARKED_THREADS`] (`marked`: those raised before).
+pub(crate) fn audio_thread_priority(wanted: i32, current: i32, marked: u32) -> Option<i32> {
+    (wanted != 0 && current < wanted && marked < MARKED_THREADS).then_some(wanted)
+}
+
+/// Whether a title thread seen doing audio work is taken out of the title
+/// thread priority cap (`super::placement`'s `SIMONE_TITLE_PRIORITY_CAP`):
+/// one this module raised (`raised`), or one it found at the wanted priority
+/// or above (`current`, a time-critical mixer). With `SIMONE_AUDIO_PRIORITY=0`
+/// (`wanted` 0) this module leaves the title's threads alone, and so the cap
+/// holds for all of them. A thread left low for the limit of raised threads
+/// stays under the cap too.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn out_of_the_priority_cap(wanted: i32, current: i32, raised: bool) -> bool {
+    wanted != 0 && (raised || current >= wanted)
+}
+
+/// The audio work a thread of the title does here with a deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum AudioWork {
+    /// The coprocessor's commands (this file).
+    Coprocessor = 1,
+    /// The decoder's commands (`super::apu`).
+    Decoder = 2,
+    /// The reverb's blocks (`super::dsp`).
+    Reverb = 4,
+}
+
+impl AudioWork {
+    fn name(self) -> &'static str {
+        match self {
+            AudioWork::Coprocessor => "coprocessor commands",
+            AudioWork::Decoder => "decoder commands",
+            AudioWork::Reverb => "reverb blocks",
+        }
+    }
+}
+
+/// Called where a thread of the title does audio work with a deadline (the
+/// reverb's blocks, the decoder's commands, the coprocessor's commands).
+/// The first time a thread comes here for a kind of work, one line says
+/// what it does and at which priority it runs, and a thread below
+/// `SIMONE_AUDIO_PRIORITY` is
+/// raised to it: in a busy scene every processor of the process has work,
+/// and a mixer at normal priority waits its turn behind the frame's
+/// threads, a block comes late and the title plays a gap. A thread already
+/// at or above it (a time-critical mixer) is left as it is.
+pub(crate) fn mark_audio_thread(work: AudioWork) {
+    thread_local! {
+        static SEEN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+    let seen = SEEN.get();
+    if seen & work as u8 != 0 {
+        return;
+    }
+    SEEN.set(seen | work as u8);
+    let what = work.name();
+    // Not in unit tests: their threads are not a title's.
+    #[cfg(all(windows, not(test)))]
+    {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority,
+        };
+        static WANTED: OnceLock<i32> = OnceLock::new();
+        static MARKED: AtomicU32 = AtomicU32::new(0);
+        static LINES: AtomicU32 = AtomicU32::new(0);
+        let wanted = *WANTED.get_or_init(|| {
+            parse_audio_priority(std::env::var("SIMONE_AUDIO_PRIORITY").ok().as_deref())
+        });
+        // SAFETY: this thread's own pseudo handle and id.
+        let (thread, was) =
+            unsafe { (GetCurrentThreadId(), GetThreadPriority(GetCurrentThread())) };
+        let marked = MARKED.load(Ordering::Relaxed);
+        let set = audio_thread_priority(wanted, was, marked).filter(|&priority| {
+            // SAFETY: this thread's own priority.
+            unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
+        });
+        if set.is_some() {
+            MARKED.fetch_add(1, Ordering::Relaxed);
+        }
+        // The cap on the title's priorities leaves this thread's later requests alone, so that
+        // a "highest" of the title does not bring it down to above normal again.
+        if out_of_the_priority_cap(wanted, was, set.is_some())
+            && !super::placement::exempt_audio_thread(thread)
+        {
+            tracing::warn!(
+                thread,
+                what,
+                "audio: the title has more audio threads than the priority cap leaves alone; \
+                 SIMONE_TITLE_PRIORITY_CAP still holds this thread's later requests"
+            );
+        }
+        // The first threads only: a title with many such threads must not fill the log.
+        if LINES.fetch_add(1, Ordering::Relaxed) < 16 {
+            match set {
+                Some(now) => tracing::info!(
+                    thread,
+                    what,
+                    was,
+                    now,
+                    "audio: a thread of the title does audio work; its priority is raised \
+                     (SIMONE_AUDIO_PRIORITY; 0 leaves it)"
+                ),
+                None if wanted != 0 && was < wanted => tracing::warn!(
+                    thread,
+                    what,
+                    priority = was,
+                    "audio: one more thread of the title does audio work; its priority is \
+                     left (4 are raised at most)"
+                ),
+                None => tracing::info!(
+                    thread,
+                    what,
+                    priority = was,
+                    "audio: a thread of the title does audio work; its priority is left"
+                ),
+            }
+        }
+    }
+    #[cfg(not(all(windows, not(test))))]
+    let _ = what;
+}
+
+#[cfg(test)]
+mod thread_setup_tests {
+    use super::{
+        audio_thread_priority, out_of_the_priority_cap, parse_audio_ftz, parse_audio_priority,
+    };
+
+    #[test]
+    fn the_ftz_switch_is_on_unless_an_off_word() {
+        assert!(parse_audio_ftz(None));
+        assert!(parse_audio_ftz(Some("1")));
+        assert!(!parse_audio_ftz(Some(" Off ")));
+        assert!(!parse_audio_ftz(Some("0")));
+    }
+
+    #[test]
+    fn the_title_audio_priority_is_highest_unless_given() {
+        assert_eq!(parse_audio_priority(None), 2);
+        assert_eq!(parse_audio_priority(Some(" 1 ")), 1);
+        assert_eq!(parse_audio_priority(Some("0")), 0);
+        assert_eq!(parse_audio_priority(Some("9")), 2);
+        assert_eq!(parse_audio_priority(Some("-9")), -2);
+        assert_eq!(parse_audio_priority(Some("high")), 2);
+    }
+
+    #[test]
+    fn a_title_audio_thread_is_raised_never_lowered_and_four_at_most() {
+        // Normal and above normal go to highest.
+        assert_eq!(audio_thread_priority(2, 0, 0), Some(2));
+        assert_eq!(audio_thread_priority(2, 1, 3), Some(2));
+        // At it or above it (time critical is 15): left.
+        assert_eq!(audio_thread_priority(2, 2, 0), None);
+        assert_eq!(audio_thread_priority(2, 15, 0), None);
+        // The fifth thread is left; so is every thread with the switch at 0.
+        assert_eq!(audio_thread_priority(2, 0, 4), None);
+        assert_eq!(audio_thread_priority(0, -2, 0), None);
+    }
+
+    #[test]
+    fn a_raised_or_high_audio_thread_leaves_the_priority_cap_and_no_other() {
+        // Raised by this module (the cap held it at above normal before).
+        assert!(out_of_the_priority_cap(2, 1, true));
+        // Found at the wanted priority or above: a time-critical mixer.
+        assert!(out_of_the_priority_cap(2, 15, false));
+        assert!(out_of_the_priority_cap(2, 2, false));
+        // The fifth low thread is not raised, and the cap keeps it.
+        assert!(!out_of_the_priority_cap(2, 1, false));
+        // With the switch at 0 this module leaves all threads to the cap.
+        assert!(!out_of_the_priority_cap(0, 15, false));
+        assert!(!out_of_the_priority_cap(0, 0, false));
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod ftz_tests {
+    use super::{
+        FTZ_DAZ, flush_denormals_here, flush_denormals_on_this_thread, mxcsr, parse_audio_ftz,
+    };
+
+    /// The switch as this test run has it (`SIMONE_AUDIO_FTZ=0` turns the flush off).
+    fn switch_on() -> bool {
+        parse_audio_ftz(std::env::var("SIMONE_AUDIO_FTZ").ok().as_deref())
+    }
+
+    /// With the switch off, no thread's MXCSR is changed.
+    #[test]
+    fn nothing_is_flushed_with_the_switch_off() {
+        if switch_on() {
+            return;
+        }
+        std::thread::spawn(|| {
+            let before = mxcsr();
+            flush_denormals_on_this_thread();
+            assert!(flush_denormals_here().is_none());
+            assert_eq!(mxcsr(), before);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Only the thread that asks flushes: a denormal stays one elsewhere.
+    #[test]
+    fn denormals_are_flushed_on_the_asking_thread_only() {
+        if !switch_on() {
+            return;
+        }
+        let tiny = f32::from_bits(1);
+        let before = mxcsr();
+        let (bits, product) = std::thread::spawn(move || {
+            flush_denormals_on_this_thread();
+            (
+                mxcsr(),
+                std::hint::black_box(tiny) * std::hint::black_box(1.0f32),
+            )
+        })
+        .join()
+        .unwrap();
+        assert_eq!(bits & FTZ_DAZ, FTZ_DAZ);
+        assert_eq!(product, 0.0);
+        assert_eq!(mxcsr(), before);
+        assert_eq!(
+            (std::hint::black_box(tiny) * std::hint::black_box(1.0f32)).to_bits(),
+            1
+        );
+    }
+
+    /// A stretch of our code on a title thread flushes, and the thread's
+    /// own MXCSR is back after it.
+    #[test]
+    fn a_flushed_stretch_puts_the_thread_back() {
+        if !switch_on() {
+            return;
+        }
+        std::thread::spawn(|| {
+            let tiny = f32::from_bits(1);
+            let before = mxcsr();
+            assert_eq!(before & FTZ_DAZ, 0, "a new thread does not flush");
+            {
+                let _flushed = flush_denormals_here().expect("the switch is on by default");
+                assert_eq!(mxcsr() & FTZ_DAZ, FTZ_DAZ);
+                assert_eq!(
+                    std::hint::black_box(tiny) * std::hint::black_box(1.0f32),
+                    0.0
+                );
+                assert!(
+                    flush_denormals_here().is_none(),
+                    "flushing already: nothing to undo"
+                );
+            }
+            assert_eq!(mxcsr(), before);
+            assert_eq!(
+                (std::hint::black_box(tiny) * std::hint::black_box(1.0f32)).to_bits(),
+                1
+            );
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::health::{Minute, PERIOD_US, Peak, Sum, TITLE_GRACE_US, due};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[test]
+    fn a_sum_adds_and_a_peak_keeps_the_largest_until_taken() {
+        let sum = Sum::new();
+        sum.add(3);
+        sum.add(4);
+        assert_eq!(sum.take(), 7);
+        assert_eq!(sum.take(), 0);
+        let peak = Peak::new();
+        peak.note(5);
+        peak.note(9);
+        peak.note(2);
+        assert_eq!(peak.take(), 9);
+        assert_eq!(peak.take(), 0);
+    }
+
+    #[test]
+    fn the_line_is_due_once_a_minute_and_to_one_caller() {
+        let at = AtomicU64::new(0);
+        // The first call starts the first period and writes nothing.
+        assert!(!due(&at, 1_000, 0));
+        assert_eq!(at.load(Relaxed), 1_000 + PERIOD_US);
+        assert!(!due(&at, PERIOD_US, 0));
+        // Due: the first caller writes, the next one does not.
+        assert!(due(&at, 1_000 + PERIOD_US, 0));
+        assert!(!due(&at, 1_001 + PERIOD_US, 0));
+        // A thread of the title waits for ours first.
+        let late = 1_000 + 2 * PERIOD_US + TITLE_GRACE_US;
+        assert!(!due(&at, late - 1, TITLE_GRACE_US));
+        assert!(due(&at, late, TITLE_GRACE_US));
+        assert_eq!(at.load(Relaxed), late + PERIOD_US);
+    }
+
+    #[test]
+    fn a_minute_without_sound_work_writes_no_line() {
+        let mut minute = Minute {
+            xma_passes: 30_000,
+            xma_busy_us: 900,
+            ..Minute::default()
+        };
+        assert!(minute.idle(), "idle decoder passes are not sound work");
+        minute.xma_takes = 1;
+        assert!(!minute.idle());
+        assert!(
+            !Minute {
+                opus_full: 1,
+                ..Minute::default()
+            }
+            .idle()
+        );
+        assert!(
+            !Minute {
+                dsp_blocks: 1,
+                ..Minute::default()
+            }
+            .idle()
+        );
+    }
+}
+
 // The APU heap.
 
 struct Block {
@@ -258,20 +1006,21 @@ fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Memory::VirtualLock;
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
-        };
-        // Grow the working-set quota so VirtualLock can keep these pages.
+        use windows_sys::Win32::System::Memory::{GetProcessWorkingSetSizeEx, SetProcessWorkingSetSizeEx};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // Grow the working-set quota so VirtualLock can keep these pages. The flags that are
+        // set (the hard minimum of `SIMONE_KEEP_RESIDENT`, `resident.rs`) are written back:
+        // `SetProcessWorkingSetSize` would clear them.
         let process = unsafe { GetCurrentProcess() };
-        let (mut min, mut max) = (0usize, 0usize);
-        // SAFETY: this process, and two outputs for its working-set quota.
-        let got = unsafe { GetProcessWorkingSetSize(process, &mut min, &mut max) } != 0;
+        let (mut min, mut max, mut flags) = (0usize, 0usize, 0u32);
+        // SAFETY: this process, and three outputs for its working-set quota and flags.
+        let got = unsafe { GetProcessWorkingSetSizeEx(process, &mut min, &mut max, &mut flags) } != 0;
         if got {
             let need = size.saturating_mul(2).max(64 << 20);
             let min = min.saturating_add(need);
             let max = max.max(min).saturating_add(need);
             // SAFETY: this process; the sizes are the current quota plus the block.
-            unsafe { SetProcessWorkingSetSize(process, min, max) };
+            unsafe { SetProcessWorkingSetSizeEx(process, min, max, flags) };
         }
         // SAFETY: a heap block we just allocated, of `size` bytes.
         let ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
@@ -909,6 +1658,13 @@ impl Xma {
         taken.blocks += blocks as usize;
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
+        // The read block reached the write block with input still to
+        // decode: the mixer took all there was, so the decoder is behind
+        // it and the next read finds nothing.
+        health::XMA_TAKES.add(1);
+        let dry =
+            blocks > 0 && read == context.field(0, 27, 5) % size && context.field(0, 20, 2) != 0;
+        health::XMA_DRY.add(u64::from(dry));
         drop(taken);
         wake_decoder();
     }
@@ -937,6 +1693,7 @@ impl Xma {
             first = false;
         }
         let took = start.elapsed();
+        health::xma_pass(took.as_micros() as u64, u64::from(active));
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
@@ -1174,43 +1931,61 @@ fn voice_log(xma: &Xma) {
 
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
-/// `SIMONE_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
-/// helper and submission threads run above normal too
-/// (`SIMONE_HELPER_PRIORITY=1`), and on a CPU of 8 cores their ten-odd
-/// threads starved the decoder: a voice's output ring ran dry under a
-/// submission's load and the audio lagged and stuttered (#1970). At the
-/// helpers' level it takes its turn again; a user of many cores who
-/// rather keeps the decoder out of the way of everything sets 0.
+/// `SIMONE_XMA_PRIORITY=<-2..2>` (not given: above normal). At normal
+/// priority the decoder took its turn with every thread of the frame, and on
+/// a CPU of 8 cores a voice's output ring ran dry under a submission's load:
+/// the audio lagged and stuttered (#1970). Above normal it runs ahead of
+/// them, and still behind the title's own mixer; a user of many cores who
+/// rather keeps the decoder out of the way of everything sets 0. The thread
+/// flushes denormal floats ([`flush_denormals_on_this_thread`]) and feeds
+/// the minute's line ([`health`]). If it does not start, the log says so
+/// and there is nothing to wake.
 fn wake_decoder() {
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            let priority = std::env::var("SIMONE_XMA_PRIORITY")
-                .ok()
-                .and_then(|v| v.trim().parse::<i32>().ok())
-                .map_or(1, |p| p.clamp(-2, 2));
-            tracing::info!(priority, "XMA decoder: thread (SIMONE_XMA_PRIORITY)");
-            std::thread::Builder::new()
-                .name("simone XMA decoder".into())
-                .spawn(move || {
-                    #[cfg(windows)]
-                    if priority != 0 {
-                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                        // SAFETY: this thread's own priority.
-                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                    }
-                    let mut busy = Vec::new();
-                    loop {
-                        #[cfg(feature = "diagnostics")]
-                        voice_log(&xma());
-                        xma().pump(&mut busy);
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
-                    }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
-        })
-        .unpark();
+    static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
+    let decoder = DECODER.get_or_init(|| {
+        let priority = std::env::var("SIMONE_XMA_PRIORITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map_or(1, |p| p.clamp(-2, 2));
+        tracing::info!(priority, "XMA decoder: thread (SIMONE_XMA_PRIORITY)");
+        let spawned = std::thread::Builder::new()
+            .name("simone XMA decoder".into())
+            .spawn(move || {
+                flush_denormals_on_this_thread();
+                #[cfg(windows)]
+                if priority != 0 {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority,
+                    };
+                    // SAFETY: this thread's own priority.
+                    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                }
+                let mut busy = Vec::new();
+                loop {
+                    health::xma_pass_starts();
+                    #[cfg(feature = "diagnostics")]
+                    voice_log(&xma());
+                    xma().pump(&mut busy);
+                    health::tick();
+                    // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                    std::thread::park_timeout(std::time::Duration::from_millis(2));
+                }
+            });
+        match spawned {
+            Ok(handle) => Some(handle.thread().clone()),
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    "XMA decoder: its thread did not start; XMA voices stay silent"
+                );
+                None
+            }
+        }
+    });
+    if let Some(decoder) = decoder {
+        health::xma_wake_asked();
+        decoder.unpark();
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -1286,6 +2061,7 @@ impl State {
         }
         if self.messages.len() >= self.capacity {
             self.dropped = self.dropped.saturating_add(1);
+            health::ACP_DROPPED.add(1);
             tracing::debug!(kind, dropped = self.dropped, "coprocessor message dropped");
             return;
         }
@@ -1374,6 +2150,16 @@ extern "system" fn disconnect(this: *mut Acp) -> HRESULT {
     S_OK
 }
 
+/// Whether coprocessor command `command` is audio work with a deadline, so
+/// that the thread that sends it is an audio thread ([`mark_audio_thread`]).
+/// The message registrations are not: the title sends them once at its
+/// start, from a thread of its job pool, before its audio thread runs. With
+/// them counted, that job thread was raised and taken out of the priority
+/// cap as if it were the mixer.
+fn coprocessor_command_has_a_deadline(command: u32) -> bool {
+    !matches!(command, REGISTER_MESSAGES | UNREGISTER_MESSAGES)
+}
+
 /// Done at once: message registrations take effect, a flowgraph completes
 /// unprocessed, a command with an id is acknowledged, and its notification
 /// word is set.
@@ -1389,6 +2175,9 @@ extern "system" fn submit(
     if command < 64 && *lock(&SEEN) & 1 << command == 0 {
         *lock(&SEEN) |= 1 << command;
         tracing::info!(command, "first coprocessor command of this kind");
+    }
+    if coprocessor_command_has_a_deadline(command) {
+        mark_audio_thread(AudioWork::Coprocessor);
     }
     let mut state = state(this);
     let word = |at: usize| -> Option<u32> {
@@ -1721,6 +2510,16 @@ mod tests {
         assert_eq!(live.field(0, 20, 1), 0, "decoder change was applied");
         assert_eq!(live.field(0, 0, 12), 9, "unrelated live fields were not overwritten");
         assert_eq!(live.field(0, 27, 5), 2);
+    }
+
+    #[test]
+    fn the_message_registrations_do_not_make_an_audio_thread() {
+        for setup in [REGISTER_MESSAGES, UNREGISTER_MESSAGES] {
+            assert!(!coprocessor_command_has_a_deadline(setup), "{setup}");
+        }
+        for work in [LOAD_FLOWGRAPH, ENABLE_XMA, ENABLE_XMAS, DISABLE_XMA, ADVANCE_XMA_READ, 40] {
+            assert!(coprocessor_command_has_a_deadline(work), "{work}");
+        }
     }
 
     #[test]

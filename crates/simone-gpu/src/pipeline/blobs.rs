@@ -13,9 +13,13 @@
 //! it had compiled (two runs compiled the same 2,500 one after
 //! the other).
 //!
-//! - An entry is `blobs/<first two hex digits>/<the rest>` beside the
-//!   library's file: a header of ours (a tag, the blob's length and a hash
-//!   of it), then the host's blob. A file that is short, of another tag or
+//! - An entry is `<entries' folder>/<first two hex digits>/<the rest>`
+//!   beside the library's file. The folder is `blobs-<16 hex digits>` of a
+//!   hash of the adapter and its driver's version on native Windows
+//!   ([`host_folder`]), `blobs-<host>` under vkd3d-proton ([`vkd3d_host`])
+//!   and `blobs-pix` with the GPU capture library. A header of ours (a tag,
+//!   the blob's length and a hash of it) comes first, then the host's blob.
+//!   A file that is short, of another tag or
 //!   whose hash does not match is counted as damaged and taken as absent.
 //! - Entries are written once, by one writer thread below normal priority
 //!   fed by a channel, to a temporary name and renamed when complete: a
@@ -62,26 +66,103 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
     DIR.get()
 }
 
+/// The host adapter and its user-mode driver, set once by the host device
+/// ([`set_host_adapter`]): PCI vendor id, PCI device id and the driver's
+/// version as `IDXGIAdapter::CheckInterfaceSupport` gives it (`None` if the
+/// call failed).
+static ADAPTER: OnceLock<(u32, u32, Option<u64>)> = OnceLock::new();
+
+/// Tells the cache which adapter and driver the host device runs on. Called
+/// once, by the host device, before any pipeline is made. On native Windows
+/// the entries' folder is named by these three ([`host_folder`]): the driver
+/// refuses every blob of another driver version
+/// (`D3D12_ERROR_DRIVER_VERSION_MISMATCH`), so after a driver update the
+/// entries of the old one must not be read.
+pub(crate) fn set_host_adapter(vendor: u32, device: u32, umd: Option<i64>) {
+    let _ = ADAPTER.set((vendor, device, umd.map(|v| v as u64)));
+    // Names the folder now (and says so in the log) if the cache's folder is known.
+    let _ = entries();
+}
+
+/// The entries' folder on native Windows, keyed by the host adapter and its
+/// user-mode driver: `blobs-` and 16 hex digits of a hash of the PCI vendor
+/// id, the PCI device id and the driver's version (4 x 16 bits, as
+/// `IDXGIAdapter::CheckInterfaceSupport` gives it, 0 if unknown).
+///
+/// A driver update changes the version, so the new run has a folder of its
+/// own and its pipelines are made again once (a pipeline compiled live while
+/// a draw waits took 1 to 2.6 s, and stalls reached 20 s, when each old blob
+/// was refused one by one). The folders of earlier drivers stay on disk
+/// and can be deleted by hand.
+pub(crate) fn host_folder(vendor: u32, device: u32, umd: u64) -> String {
+    // FNV-1a, 64 bits, over the three values in little-endian bytes.
+    let bytes = [&vendor.to_le_bytes()[..], &device.to_le_bytes()[..], &umd.to_le_bytes()[..]].concat();
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("blobs-{hash:016x}")
+}
+
 /// The entries' folder: one of its own with the GPU capture library in
 /// the process, which the host takes no other run's pipelines with
-/// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
-/// made for ([`vkd3d_host`]).
+/// (`crate::pix`), under vkd3d-proton one for each host the blobs are
+/// made for ([`vkd3d_host`]), and on native Windows one for each adapter
+/// and driver ([`host_folder`]). `None` until the host adapter is known
+/// ([`set_host_adapter`]) on native Windows: no entry is then read or
+/// written, which is safe (the pipelines are made without a cache).
 fn entries() -> Option<PathBuf> {
     static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(path) = ENTRIES.get() {
+        return Some(path.clone());
+    }
     let dir = DIR.get()?;
-    Some(
-        ENTRIES
-            .get_or_init(|| {
-                if crate::pix::capturing() {
-                    dir.join("blobs-pix")
-                } else if let Some(host) = vkd3d_host() {
-                    dir.join(format!("blobs-{host}"))
-                } else {
-                    dir.join("blobs")
-                }
-            })
-            .clone(),
-    )
+    let (path, what) = if crate::pix::capturing() {
+        (dir.join("blobs-pix"), "the GPU capture library is loaded".to_owned())
+    } else if let Some(host) = vkd3d_host() {
+        (dir.join(format!("blobs-{host}")), "vkd3d-proton host".to_owned())
+    } else if crate::host::on_wine() {
+        (dir.join("blobs"), "vkd3d-proton host, not read".to_owned())
+    } else {
+        let &(vendor, device, umd) = ADAPTER.get()?;
+        let what = format!(
+            "adapter {vendor:04x}:{device:04x}, driver {}",
+            umd.map_or_else(|| "unknown".to_owned(), |v| crate::amdgen::driver_version(v as i64))
+        );
+        (dir.join(host_folder(vendor, device, umd.unwrap_or(0))), what)
+    };
+    let mut announce = false;
+    let path = ENTRIES
+        .get_or_init(|| {
+            announce = true;
+            path
+        })
+        .clone();
+    if announce {
+        say_folder(&path, &what, dir);
+    }
+    Some(path)
+}
+
+/// The log line at the start: which folder the pipelines are kept in, and
+/// that they are made again if it is new or empty.
+fn say_folder(path: &Path, what: &str, dir: &Path) {
+    let empty = std::fs::read_dir(path).map_or(true, |mut entries| entries.next().is_none());
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if empty {
+        tracing::info!(
+            folder = %name,
+            host = what,
+            "pipeline blobs: this folder is new or empty, so the pipelines are made again for this driver (once)"
+        );
+    } else {
+        tracing::info!(folder = %name, host = what, "pipeline blobs: entries are kept in this folder");
+    }
+    // The folder of the earlier versions, before the key: not used any more.
+    let legacy = dir.join("blobs");
+    if name != "blobs" && legacy.is_dir() {
+        tracing::info!(
+            folder = %legacy.display(),
+            "pipeline blobs: the folder `blobs` is not used any more (an old driver's entries are refused). Delete it to free the disk space"
+        );
+    }
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -494,6 +575,12 @@ pub(crate) fn pipeline(
                         first
                     };
                     if first {
+                        tracing::warn!(
+                            error = %e,
+                            "pipeline blobs: the host refused a cached blob (after a driver update, or a damaged \
+                             entry): the pipeline is compiled again while a draw waits, which can take seconds. \
+                             This line is said once, the counts line has the number"
+                        );
                         tracing::debug!(
                             error = %e,
                             "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
@@ -739,4 +826,64 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_folder;
+
+    /// A driver version as `CheckInterfaceSupport` packs it (a.b.c.d, 16 bits each).
+    fn v(a: u64, b: u64, c: u64, d: u64) -> u64 {
+        a << 48 | b << 32 | c << 16 | d
+    }
+
+    #[test]
+    fn folder_is_blobs_and_sixteen_hex_digits() {
+        let folder = host_folder(0x10de, 0x2882, v(32, 0, 15, 8157));
+        let hex = folder.strip_prefix("blobs-").expect("the prefix");
+        assert_eq!(hex.len(), 16);
+        assert!(hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    }
+
+    #[test]
+    fn folder_is_a_pure_function() {
+        let a = host_folder(0x10de, 0x2882, v(32, 0, 15, 8157));
+        let b = host_folder(0x10de, 0x2882, v(32, 0, 15, 8157));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn folder_differs_by_driver_version() {
+        let old = host_folder(0x10de, 0x2882, v(32, 0, 15, 8157));
+        let new = host_folder(0x10de, 0x2882, v(32, 0, 15, 8158));
+        let newer = host_folder(0x10de, 0x2882, v(32, 0, 16, 8157));
+        assert_ne!(old, new);
+        assert_ne!(old, newer);
+        assert_ne!(new, newer);
+    }
+
+    #[test]
+    fn folder_differs_by_vendor_and_device() {
+        let base = host_folder(0x10de, 0x2882, v(32, 0, 15, 8157));
+        assert_ne!(base, host_folder(0x1002, 0x2882, v(32, 0, 15, 8157)));
+        assert_ne!(base, host_folder(0x10de, 0x2883, v(32, 0, 15, 8157)));
+        // The three values do not run into each other.
+        assert_ne!(host_folder(1, 2, 3), host_folder(2, 1, 3));
+        assert_ne!(host_folder(1, 2, 3), host_folder(1, 3, 2));
+    }
+
+    #[test]
+    fn folder_never_names_the_other_folders() {
+        for (vendor, device, umd) in [(0, 0, 0), (0x10de, 0x2882, 0), (0xffff, 0xffff, u64::MAX)] {
+            let folder = host_folder(vendor, device, umd);
+            assert_ne!(folder, "blobs");
+            assert_ne!(folder, "blobs-pix");
+        }
+    }
+
+    #[test]
+    fn folder_known_answer() {
+        // Pinned: a change here moves every user's entries to a new folder.
+        assert_eq!(host_folder(0x10de, 0x2882, v(32, 0, 15, 8157)), "blobs-1a7b1c2c81e2bf9e");
+    }
 }

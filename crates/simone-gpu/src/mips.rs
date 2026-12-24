@@ -541,7 +541,12 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    let ops = std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()));
+    if !ops.is_empty() {
+        MINUTE.add(M_OPS, ops.len() as u64);
+        MINUTE.most(M_OPS_MOST, ops.len() as u64);
+    }
+    ops
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -714,6 +719,8 @@ pub fn wants_reads(handle: u64) -> bool {
 pub fn not_read(len: u64) {
     add(READS_SAVED, 1);
     add(READ_BYTES_SAVED, len);
+    MINUTE.add(M_READS_SAVED, 1);
+    MINUTE.add(M_READ_BYTES_SAVED, len);
 }
 
 /// The destination of one read of the handle's open change: real memory of
@@ -728,6 +735,8 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    MINUTE.add(M_READS, 1);
+    MINUTE.add(M_READ_BYTES, len);
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -1368,7 +1377,10 @@ fn detile(
                 // the detiling just now.
                 d.hashes.push(((level, slice), unsafe { piece_hash(data, &f, rows, row_bytes) }));
             }
-            add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+            let piece =
+                u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth);
+            add(count, piece);
+            MINUTE.add(M_UPLOAD_BYTES, piece);
             let mut f = f;
             f.Offset += at;
             copies.push((sub, f));
@@ -1609,6 +1621,7 @@ impl Store {
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            MINUTE.add(M_NOT_FOUND, 1);
             return None;
         };
         if s.key != *key {
@@ -1617,18 +1630,22 @@ impl Store {
                 format!("{name:?} (texinfo {texinfo:#x}) asked for with description {key:x?}; the store's is of {other:x?}")
             });
             add(NOT_FOUND, 1);
+            MINUTE.add(M_NOT_FOUND, 1);
             return None;
         }
         if s.hosted.unmade() {
             add(NOT_FOUND, 1);
+            MINUTE.add(M_NOT_FOUND, 1);
             return None;
         }
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(FROM_KEPT, 1);
+            MINUTE.add(M_FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
+            MINUTE.add(M_FROM_SHOWN, 1);
         }
         s.users += 1;
         Some((s.hosted.clone(), s.hashes.clone()))
@@ -1728,6 +1745,8 @@ impl Store {
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
+        MINUTE.add(M_DROPPED, 1);
+        MINUTE.add(M_DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
@@ -1774,10 +1793,25 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+/// The bytes of the kept textures as they were at the last submission
+/// ([`submission`]): for readers that take no lock (the minute lines).
+static KEPT_NOW: AtomicU64 = AtomicU64::new(0);
+
+/// [`KEPT_NOW`].
+pub(crate) fn kept_now() -> u64 {
+    KEPT_NOW.load(Relaxed)
+}
+
 /// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// (`Host::mips_send`), and the pool budget's (`crate::pager::budget_step`,
+/// which goes by what is kept and is called with the handles' lock let go).
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    let kept = with_mips(|m| {
+        m.store.trim();
+        m.store.kept_bytes
+    });
+    KEPT_NOW.store(kept, Relaxed);
+    crate::pager::budget_step(kept);
 }
 
 /// Diagnostics builds with `SIMONE_KEPT_CHECK=1` (read once): a change
@@ -2632,11 +2666,144 @@ pub(crate) fn remade(n: u64) {
     add(SLOTS_REMADE, n);
 }
 
-/// The periodic line, beside the allocator's (`crate::host`): in a
-/// diagnostics build the handles' counts per frame; in every build the
-/// premises found wrong since the start, when one of the counts moved since
-/// the line last said them.
+// The minute line's sums, in every build ([`minute`]): storage reads into
+// transient buffers and their bytes, reads not made for a change answered
+// from the store; changes answered from a kept texture, from a shown one,
+// not found; bytes detiled into upload memory; ops taken by submissions and
+// the most one took; kept textures dropped for the card's budget; and the
+// time on the submitting thread in `Host::mips_send` and
+// `Host::texture_drain` (nanoseconds: the total, the longest call, the
+// calls; the drains' uploads).
+const M_READS: usize = 0;
+const M_READ_BYTES: usize = 1;
+const M_READS_SAVED: usize = 2;
+const M_READ_BYTES_SAVED: usize = 3;
+const M_FROM_KEPT: usize = 4;
+const M_FROM_SHOWN: usize = 5;
+const M_NOT_FOUND: usize = 6;
+const M_UPLOAD_BYTES: usize = 7;
+const M_OPS: usize = 8;
+const M_OPS_MOST: usize = 9;
+const M_DROPPED: usize = 10;
+const M_DROPPED_BYTES: usize = 11;
+const M_SEND_NS: usize = 12;
+const M_SEND_MOST_NS: usize = 13;
+const M_SENDS: usize = 14;
+const M_DRAIN_NS: usize = 15;
+const M_DRAIN_MOST_NS: usize = 16;
+const M_DRAINS: usize = 17;
+const M_DRAIN_UPLOADS: usize = 18;
+const M_COUNTS: usize = 19;
+
+static MINUTE: crate::minute::Sums<M_COUNTS> = crate::minute::Sums::new();
+static MINUTE_GATE: crate::minute::Gate = crate::minute::Gate::new();
+
+/// `Host::mips_send` took `elapsed` on the submitting thread (every call,
+/// also one with nothing queued).
+pub(crate) fn send_took(elapsed: std::time::Duration) {
+    let ns = elapsed.as_nanos() as u64;
+    MINUTE.add(M_SEND_NS, ns);
+    MINUTE.most(M_SEND_MOST_NS, ns);
+    MINUTE.add(M_SENDS, 1);
+}
+
+/// `Host::texture_drain` took `elapsed` on the submitting thread, with
+/// `uploads` uploads of the texture events in its list.
+pub(crate) fn drain_took(elapsed: std::time::Duration, uploads: usize) {
+    let ns = elapsed.as_nanos() as u64;
+    MINUTE.add(M_DRAIN_NS, ns);
+    MINUTE.most(M_DRAIN_MOST_NS, ns);
+    MINUTE.add(M_DRAINS, 1);
+    MINUTE.add(M_DRAIN_UPLOADS, uploads as u64);
+}
+
+/// The minute line's text, from the sums `s` and the kept textures' bytes.
+fn minute_text(s: &[u64; M_COUNTS], kept: u64) -> String {
+    use crate::minute::mb;
+    let ms = |ns: u64| ns as f64 / 1e6;
+    format!(
+        "mip textures, last minute: reads {} ({} MB), reads not made {} ({} MB); changes answered \
+         from a kept texture {}, from a shown texture {}, not found {}; uploaded {} MB, {} queued \
+         ops (most in one submission {}); kept now {} MB, dropped for the card's budget {} ({} \
+         MB); mips_send {} calls, total {:.1} ms, longest {:.2} ms; texture_drain {} calls with {} \
+         uploads, total {:.1} ms, longest {:.2} ms",
+        s[M_READS],
+        mb(s[M_READ_BYTES]),
+        s[M_READS_SAVED],
+        mb(s[M_READ_BYTES_SAVED]),
+        s[M_FROM_KEPT],
+        s[M_FROM_SHOWN],
+        s[M_NOT_FOUND],
+        mb(s[M_UPLOAD_BYTES]),
+        s[M_OPS],
+        s[M_OPS_MOST],
+        mb(kept),
+        s[M_DROPPED],
+        mb(s[M_DROPPED_BYTES]),
+        s[M_SENDS],
+        ms(s[M_SEND_NS]),
+        ms(s[M_SEND_MOST_NS]),
+        s[M_DRAINS],
+        s[M_DRAIN_UPLOADS],
+        ms(s[M_DRAIN_NS]),
+        ms(s[M_DRAIN_MOST_NS]),
+    )
+}
+
+/// Every build's minute line, at INFO (a release build's log has no other
+/// word of the streamed textures). No lock: the sums are atomics, the kept
+/// bytes the copy of the last submission ([`kept_now`]).
+fn minute() {
+    if MINUTE_GATE.due(crate::host::now_ms()).is_none() {
+        return;
+    }
+    tracing::info!("{}", minute_text(&MINUTE.take(), kept_now()));
+}
+
+#[cfg(test)]
+mod minute_tests {
+    use super::*;
+
+    #[test]
+    fn the_minute_line_says_counts_megabytes_and_milliseconds() {
+        const MIB: u64 = 1 << 20;
+        let mut s = [0u64; M_COUNTS];
+        s[M_READS] = 640;
+        s[M_READ_BYTES] = 96 * MIB;
+        s[M_READS_SAVED] = 200;
+        s[M_READ_BYTES_SAVED] = 30 * MIB;
+        s[M_FROM_KEPT] = 150;
+        s[M_FROM_SHOWN] = 50;
+        s[M_NOT_FOUND] = 400;
+        s[M_UPLOAD_BYTES] = 120 * MIB;
+        s[M_OPS] = 900;
+        s[M_OPS_MOST] = 37;
+        s[M_DROPPED] = 12;
+        s[M_DROPPED_BYTES] = 48 * MIB;
+        s[M_SEND_NS] = 250_400_000;
+        s[M_SEND_MOST_NS] = 7_250_000;
+        s[M_SENDS] = 24_000;
+        s[M_DRAIN_NS] = 31_000_000;
+        s[M_DRAIN_MOST_NS] = 1_500_000;
+        s[M_DRAINS] = 80;
+        s[M_DRAIN_UPLOADS] = 95;
+        assert_eq!(
+            minute_text(&s, 1500 * MIB),
+            "mip textures, last minute: reads 640 (96 MB), reads not made 200 (30 MB); changes \
+             answered from a kept texture 150, from a shown texture 50, not found 400; uploaded \
+             120 MB, 900 queued ops (most in one submission 37); kept now 1500 MB, dropped for the \
+             card's budget 12 (48 MB); mips_send 24000 calls, total 250.4 ms, longest 7.25 ms; \
+             texture_drain 80 calls with 95 uploads, total 31.0 ms, longest 1.50 ms"
+        );
+    }
+}
+
+/// The periodic line, beside the allocator's (`crate::host`): in every build
+/// the minute line ([`minute`]); in a diagnostics build the handles' counts
+/// per frame; in every build the premises found wrong since the start, when
+/// one of the counts moved since the line last said them.
 pub(crate) fn line(frames: f64) {
+    minute();
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);

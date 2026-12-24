@@ -1828,10 +1828,17 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     }
 }
 
+/// What the report of a device removal says in place of the lists'
+/// commands in the lean mode (it starts as the runtime's own "no
+/// breadcrumbs" answer does, for [`has_dred_report`]).
+const LEAN_REPORT: &str = "; no breadcrumbs (lean device-removed data keeps the page-fault record only: \
+    set SIMONE_D3D12_DRED=full and repeat the run for a report that names the command each list stopped at)";
+
 /// Whether the failure text already includes a DRED report from a submission path.
 fn has_dred_report(text: &str) -> bool {
     [
         "; page fault",
+        "; no page fault",
         "; breadcrumbs",
         "; no device-removed data",
         "; no breadcrumbs",
@@ -1848,6 +1855,8 @@ fn failure_text_detects_existing_dred_report() {
         "; breadcrumbs (done/count, list) []",
         "; no device-removed data from this D3D12",
         "; no breadcrumbs (0x887A0004)",
+        "; no page fault recorded",
+        LEAN_REPORT,
     ] {
         assert!(has_dred_report(report), "{report}");
     }
@@ -1918,15 +1927,29 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         // Device-removed data (the command that faulted, the faulting
-        // address), read when the device is removed.
+        // address), read when the device is removed. The page-fault record
+        // costs at object creation only. The auto-breadcrumbs make the
+        // runtime keep every command of every list and the card write how
+        // far it came after each, so they are for the full mode only.
         if dred_on() {
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
             if D3D12GetDebugInterface(&mut dred).is_ok()
                 && let Some(dred) = dred
             {
-                dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                if dred_full() {
+                    dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                }
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
+            tracing::info!(
+                "device-removed data: {} (SIMONE_D3D12_DRED)",
+                if dred_full() {
+                    "full: the page-fault record, and each list's commands with a marker for each draw"
+                } else {
+                    "lean: the page-fault record only. Set SIMONE_D3D12_DRED=full for a crash report \
+                     that names the command each list stopped at"
+                }
+            );
         }
         // The high-performance adapter with enhanced barriers (#852).
         let device = create_host_device()?;
@@ -1936,10 +1959,20 @@ fn create() -> windows::core::Result<Host> {
         crate::aftermath::initialize(&device);
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
-        // made or loaded) is left as it is: while those threads ran, the
-        // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
-        // moment they stopped (one run), but whether
-        // the card is slower with the shaders it then keeps is not known.
+        // made or loaded) is left as it is unless `SIMONE_D3D12_BACKGROUND`
+        // names a mode: while those threads ran, the same shot took
+        // 1,000-1,200 ms a frame, and 830-950 ms from the moment they
+        // stopped (one run). Why `off` is not the default (measured in the
+        // world, RTX 4060, 20 fps cap): the threads take 0.2 to 1.7
+        // processors at priority 1 only while the driver's store for this
+        // exe name is young (a new exe name, a new driver); after some ten
+        // runs they take 0.01 to 0.2, also while walking. With `off` or
+        // `noprofile` they take none and the process holds 0.9 GB less, but
+        // the driver then costs 0.1 to 0.3 processor more in the draws of
+        // the replay threads (its share of their time: about 15 % against
+        // 8 %), which are on the frame's path. `fast` did not end the work
+        // sooner (1.2 processors three minutes into the world).
+        set_background_work(&device, background_work());
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -1988,6 +2021,11 @@ fn create() -> windows::core::Result<Host> {
         // atomic UAV fences, `simone_shader::emit::bvh_fences_enabled`); NVIDIA unaffected.
         let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
         let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
+        // The user-mode driver's version: a new driver refuses every pipeline blob of the old
+        // one, so the pipeline entries on disk are kept by adapter and driver.
+        let umd = adapter.as_ref().and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok());
+        let (vendor, device_id) = ids.unwrap_or_default();
+        crate::pipeline::set_host_adapter(vendor, device_id, umd);
         simone_shader::emit::set_host_amd(is_amd);
         // The RX 6000 workarounds (AMD RDNA 2 under Windows): by the card's generation, its PCI
         // device id (`crate::amdgen`), where the table knows it; else by what the driver lacks:
@@ -2004,9 +2042,7 @@ fn create() -> windows::core::Result<Host> {
         let rdna2 = is_amd && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
         simone_shader::emit::set_host_rdna2(rdna2);
         if is_amd {
-            let driver = adapter
-                .as_ref()
-                .and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok())
+            let driver = umd
                 .map(crate::amdgen::driver_version)
                 .unwrap_or_else(|| "unknown".to_owned());
             tracing::info!(
@@ -2824,16 +2860,156 @@ fn record_twin_copy(
     }
 }
 
+/// How much device-removed data is kept (`SIMONE_D3D12_DRED`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DredMode {
+    /// None.
+    Off,
+    /// The page-fault record only: the faulting address and the
+    /// allocations it lies in, by the names we give them. Costs at object
+    /// creation, nothing for a command.
+    Lean,
+    /// And the runtime's auto-breadcrumbs with a marker of ours before each
+    /// of the title's draws and dispatches: a string, a marker command and
+    /// a lock for each (thousands a frame in the world), and the card
+    /// writes its progress after every command.
+    Full,
+}
+
+/// [`DredMode`] of the variable's value: unset is off, `full` (any case)
+/// is full, and every other value is lean, as any value turned the data on
+/// before the modes were told apart (the package sends `1`).
+pub(crate) fn dred_mode_of(value: Option<&str>) -> DredMode {
+    match value.map(str::trim) {
+        None => DredMode::Off,
+        Some(v) if v.eq_ignore_ascii_case("full") => DredMode::Full,
+        Some(_) => DredMode::Lean,
+    }
+}
+
+/// [`DredMode`] of this run.
+pub(crate) fn dred_mode() -> DredMode {
+    static MODE: OnceLock<DredMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var_os("SIMONE_D3D12_DRED");
+        dred_mode_of(value.as_ref().map(|v| v.to_string_lossy()).as_deref())
+    })
+}
+
 /// Whether device-removed data is on (`SIMONE_D3D12_DRED`, in every
-/// build): the runtime keeps each list's commands by kind and how far the
-/// card came in it, and names what a faulting address lies in. A diagnostics
-/// build notes every command for it ([`HostList::note_op`]); a build
-/// without, the program of each of the title's draws and dispatches
-/// ([`HostList::note_program`]), so the report of either names the programs
-/// the card stood in.
+/// build), lean or full: the runtime names what a faulting address lies
+/// in, and host objects are named for it ([`names_on`]).
 pub(crate) fn dred_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SIMONE_D3D12_DRED").is_some())
+    dred_mode() != DredMode::Off
+}
+
+/// Whether device-removed data follows the commands
+/// (`SIMONE_D3D12_DRED=full`): the runtime keeps each list's commands by
+/// kind and how far the card came in it. A diagnostics build notes every
+/// command for it ([`HostList::note_op`]); a build without, the program of
+/// each of the title's draws and dispatches ([`HostList::note_program`]),
+/// so the report of either names the programs the card stood in.
+pub(crate) fn dred_full() -> bool {
+    dred_mode() == DredMode::Full
+}
+
+#[cfg(test)]
+#[test]
+fn dred_mode_reads_lean_unless_full() {
+    assert_eq!(dred_mode_of(None), DredMode::Off);
+    // What the package sends, and every value that turned the data on before.
+    for lean in ["1", "", "0", "on", "lean", "fullest"] {
+        assert_eq!(dred_mode_of(Some(lean)), DredMode::Lean, "{lean:?}");
+    }
+    for full in ["full", "FULL", " Full "] {
+        assert_eq!(dred_mode_of(Some(full)), DredMode::Full, "{full:?}");
+    }
+}
+
+/// What the runtime's background work is set to after the device is made
+/// (`SIMONE_D3D12_BACKGROUND`, `ID3D12Device6::SetBackgroundProcessingMode`).
+/// The work is the driver's: it compiles the shaders of pipelines again, with
+/// what it measured while they ran, on the runtime's "D3D Background Thread"s.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BackgroundWork {
+    /// No call: the runtime's own mode (background work allowed).
+    Left,
+    /// `fast`: intrusive measurements allowed and their results committed at
+    /// high priority, so the driver comes to its final shaders sooner.
+    Fast,
+    /// `off`: no background work is started. Windows takes this mode in
+    /// Developer Mode only.
+    Off,
+    /// `noprofile`: no profiling by the system at all, so nothing to compile
+    /// again. Windows takes this mode in Developer Mode only.
+    NoProfile,
+}
+
+/// [`BackgroundWork`] of the variable's value (any case, spaces around it
+/// left out): unset, empty and every value not known leave the runtime as it
+/// is.
+pub(crate) fn background_work_of(value: Option<&str>) -> BackgroundWork {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("fast") => BackgroundWork::Fast,
+        Some("off") => BackgroundWork::Off,
+        Some("noprofile") => BackgroundWork::NoProfile,
+        _ => BackgroundWork::Left,
+    }
+}
+
+/// [`BackgroundWork`] of this run.
+fn background_work() -> BackgroundWork {
+    let value = std::env::var_os("SIMONE_D3D12_BACKGROUND");
+    background_work_of(value.as_ref().map(|v| v.to_string_lossy()).as_deref())
+}
+
+/// Sets the runtime's background work on `device` to `work`, and says what
+/// the runtime answered. A mode the runtime refuses (no Developer Mode, an
+/// old runtime) leaves it as it was.
+fn set_background_work(device: &ID3D12Device, work: BackgroundWork) {
+    let (mode, action, name) = match work {
+        BackgroundWork::Left => return,
+        BackgroundWork::Fast => (
+            D3D12_BACKGROUND_PROCESSING_MODE_ALLOW_INTRUSIVE_MEASUREMENTS,
+            D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS_HIGH_PRIORITY,
+            "fast: intrusive measurements, results committed at high priority",
+        ),
+        BackgroundWork::Off => (
+            D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+            D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+            "off: no background work is started",
+        ),
+        BackgroundWork::NoProfile => (
+            D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM,
+            D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+            "noprofile: no profiling by the system",
+        ),
+    };
+    let set = device
+        .cast::<ID3D12Device6>()
+        // SAFETY: a live device; no event and no answer are asked for.
+        .and_then(|d| unsafe { d.SetBackgroundProcessingMode(mode, action, None, None) });
+    match set {
+        Ok(()) => tracing::info!(
+            "host device: background work of the runtime: {name} (SIMONE_D3D12_BACKGROUND)"
+        ),
+        Err(e) => tracing::warn!(
+            "host device: background work of the runtime: the mode was refused and the runtime is \
+             left as it is (SIMONE_D3D12_BACKGROUND asked for {name}; `off` and `noprofile` need \
+             the Developer Mode of Windows): {e}"
+        ),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn background_work_is_left_unless_a_known_mode_is_named() {
+    for left in [None, Some(""), Some("0"), Some("1"), Some("on"), Some("allowed"), Some("offf")] {
+        assert_eq!(background_work_of(left), BackgroundWork::Left, "{left:?}");
+    }
+    assert_eq!(background_work_of(Some("fast")), BackgroundWork::Fast);
+    assert_eq!(background_work_of(Some(" Off ")), BackgroundWork::Off);
+    assert_eq!(background_work_of(Some("NoProfile")), BackgroundWork::NoProfile);
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -2853,11 +3029,22 @@ static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 
 /// Whether each list of a submission runs and is timed on its own, slow
 /// ones logged with their commands (`SIMONE_GPU_TIMING`, diagnostics
-/// builds; the commands are noted with `SIMONE_D3D12_DRED` on).
+/// builds; the commands are noted with `SIMONE_D3D12_DRED` on, lean or
+/// full: [`op_notes_on`]).
 #[cfg(feature = "diagnostics")]
 fn timing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SIMONE_GPU_TIMING").is_some())
+}
+
+/// Whether a diagnostics build notes each command as a marker
+/// ([`HostList::note_op`]): with the full device-removed data, whose report
+/// pairs the markers with the breadcrumbs, or in a timing run with the data
+/// on in either mode, which times the noted commands (as before the modes
+/// were told apart).
+#[cfg(feature = "diagnostics")]
+fn op_notes_on() -> bool {
+    dred_full() || (dred_on() && timing())
 }
 
 /// [`timing`] for the other modules.
@@ -7532,10 +7719,15 @@ impl Host {
     fn texture_send(&self, number: u64) {
         let _zone = simone_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
-        // texture's copies, under the same holds.
+        // texture's copies, under the same holds. (Both timed for the mip
+        // handles' minute line: this is the submitting thread.)
+        let began = std::time::Instant::now();
         self.mips_send(number);
+        crate::mips::send_took(began.elapsed());
         if let Some(drained) = crate::texevents::take() {
+            let (began, uploads) = (std::time::Instant::now(), drained.uploads.len());
             self.texture_drain(number, drained);
+            crate::mips::drain_took(began.elapsed(), uploads);
         }
         let due = crate::texevents::due();
         if !due.is_empty() {
@@ -10474,10 +10666,12 @@ impl Host {
 
     /// With `SIMONE_D3D12_DRED`: the faulting address and the allocations
     /// it lies in (by the names we give them) or the title memory copy just
-    /// below it; for each list that did not finish, the command it stopped
-    /// at and what the draws and dispatches in flight there run (the whole
-    /// command in a diagnostics build, the program in one without; or, in
-    /// lists that never started, the pipelines they bind).
+    /// below it; and with `SIMONE_D3D12_DRED=full`, for each list that did
+    /// not finish, the command it stopped at and what the draws and
+    /// dispatches in flight there run (the whole command in a diagnostics
+    /// build, the program in one without; or, in lists that never started,
+    /// the pipelines they bind). The lean mode says that the full one names
+    /// the commands.
     fn removal_data(&self, runs: &[&HostList]) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
@@ -10517,6 +10711,15 @@ impl Host {
                 }
                 text.push_str(&crate::shadow::near(va));
                 text.push_str(&crate::descriptor::host::near_heaps(va));
+            }
+            if fault_va.is_none() {
+                text.push_str("; no page fault recorded");
+            }
+            // Lean: the runtime kept no commands, so there is nothing to
+            // ask it for (it would answer "not currently available").
+            if !dred_full() {
+                text.push_str(LEAN_REPORT);
+                return text;
             }
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.
@@ -11274,7 +11477,7 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if !dred_on() {
+        if !op_notes_on() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
@@ -11292,15 +11495,18 @@ impl HostList {
         }
     }
 
-    /// In a build without diagnostics, with device-removed data on: notes
+    /// In a build without diagnostics, with the full device-removed data
+    /// on (`SIMONE_D3D12_DRED=full`): notes
     /// the program the title's draw or dispatch about to be recorded runs
     /// (`what`: its kind and the pipeline's name), as [`HostList::note_op`]
     /// notes the whole command in a diagnostics build. Called where that
     /// is, so the report reads the two alike; with nothing else noted, a
-    /// command of the layer's own has no marker before it.
+    /// command of the layer's own has no marker before it. Not in the lean
+    /// mode: this is a string, a marker command and a lock for every draw
+    /// and dispatch of the frame.
     #[cfg(not(feature = "diagnostics"))]
     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
-        if dred_on() {
+        if dred_full() {
             self.marker(what(), None);
         }
     }
@@ -14962,7 +15168,7 @@ enum MappedKind {
 
 /// For adapters without device-removed data (the software one): the last
 /// commands each list of the failed submission noted (with
-/// `SIMONE_D3D12_DRED`).
+/// `SIMONE_D3D12_DRED=full`).
 fn last_notes(runs: &[&HostList]) -> String {
     let mut text = String::new();
     for (i, r) in runs.iter().enumerate() {

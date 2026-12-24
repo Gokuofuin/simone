@@ -9,6 +9,174 @@ Shader recompile: yes. Every translated shader is built again after this change 
 minutes at the next start). The shader fixes below cause it. The CVV option under Added needs no shader recompile.
 
 ### Added
+- New switches for the world detail of the title: `SIMONE_LOD_SCALE=<0.25..4>`,
+  `SIMONE_PED_DENSITY=<0..1>` and `SIMONE_VEHICLE_DENSITY=<0..1>`. They make the title do less world
+  work in each frame. The frame rate is not the aim: the aim is a lower processor load at the frame cap.
+  Without a switch nothing changes. `SIMONE_LOD_SCALE` sets the `lod_scale` option (the distance scale of
+  object detail, also in `settings.ini` and in the `F10` menu). A value below 1 makes the title use the
+  models with less detail nearer to the camera. `SIMONE_PED_DENSITY` and `SIMONE_VEHICLE_DENSITY` put a
+  scale on the density of the people and of the vehicles that the title puts into the world by itself.
+  `0` gives a world without such people or vehicles. The switches work with game build 1.0.2.1 only.
+  Measured in the world on an RTX 4060 with a CPU of 6 cores at a cap of 20 frames a second, one run for
+  each value, without the "D3D Background Thread" threads: the two densities at `0.5` saved nothing that
+  the measurement shows, at `0.25` about 0.7 processor when the player stands and 1.0 when the player
+  walks, at `0.1` about 0.8 and 1.4, and at `0` about 1.9 and 2.1 (from 7.8 and 8.6). `SIMONE_LOD_SCALE=0.5`
+  saved about 0.7 processor when the player stands and nothing when the player walks. The load of the
+  card stayed the same. With a density of `0.25` or less the parked cars near the player are gone. No
+  shader recompile follows from this change.
+- New log line "game save: update written and flushed" at INFO in every build, one for each save
+  update of the title (`XGameSaveSubmitUpdateAsync`). It shows the container, the bytes written, the
+  time of the write with its flush, the time that the update waited for an earlier save operation, and
+  the id of the thread that did the write. If an update is not written, a warning shows the result that
+  the title gets. Before, an update that was refused for its size, for the quota or for a name conflict
+  left no line in the log. Measured in the world: the title saves its automatic save (about 310 KB) one
+  time each minute, the write takes 10 to 76 ms, and the call comes on a thread that simone made, not
+  on a job thread or a frame thread of the title. The times between presents show no longer gap at a
+  save. The save data and the result for the title do not change. No shader recompile follows from this
+  change.
+- New switch: `SIMONE_D3D12_BACKGROUND=fast|off|noprofile`. It sets the background work of the
+  Direct3D 12 runtime after simone makes the device (`ID3D12Device6::SetBackgroundProcessingMode`). In
+  this work the graphics driver compiles the shaders of the pipelines again, on the threads with the name
+  "D3D Background Thread". `fast` permits intrusive measurements and commits the results at high
+  priority. `off` starts no background work. `noprofile` stops the profiling by the system. Windows
+  accepts `off` and `noprofile` only in Developer Mode. If Windows refuses a mode, the log has a warning
+  and the runtime stays as it is. Without the switch nothing changes. Measured in the world on an RTX 4060
+  with a CPU of 6 cores: the background threads used 0.2 to 1.7 processors while the driver's shader
+  store for the exe name was new, and 0.01 to 0.2 processor after about ten runs. With `off` or
+  `noprofile` they used none, and the process held 0.9 GB less memory. But the driver then used 0.1 to
+  0.3 processor more in the draw calls. Thus `off` helps only while the store is new, and it is not the
+  default. `fast` did not end the work sooner. No shader recompile follows from this change.
+- New switch: `SIMONE_DSTORAGE_WORLD_JOBS=<0..64>`. While the title runs its world, the DirectStorage
+  workers run at most this many requests at one time. The default is a third of the usable processors, at
+  least 2, for a process with 12 usable processors or fewer (3 for 10 usable processors). A process with
+  more processors has no limit by default. On a pause menu, on the map, on a front-end screen and before
+  the world (a load), all workers run. `0` sets no limit, as before. Before, a burst of texture requests
+  in the world used all workers at the same time, and the frame and the sound lost processor time. With
+  the limit on, the helpers take requests in the world only while a request waits 250 ms or longer. Thus a
+  normal burst stays in the limit, and a backlog gets help. The urgent order starts small batches first,
+  so the limit delays the batches that read ahead. The minute line of DirectStorage counts the starts that
+  the limit held. Textures can arrive later in a burst. A load screen that the title shows while a player
+  is in the world also gets the limit. The effect on frame times is not measured in a game run. No shader
+  recompile follows from this change.
+- New switches for DirectStorage: `SIMONE_DSTORAGE_ORDER=urgent|fifo` (default `urgent`) and
+  `SIMONE_DSTORAGE_HELPERS=<0..16>` (default `2`). With `urgent`, among the queues of one priority, the
+  queue that needs the fewest bytes for its next status entry starts first. Each fourth start takes the
+  oldest request, so that a large batch continues. The title gives all its queues the same priority, so
+  before, a batch of a few texture levels took turns with a batch of thousands of requests that reads ahead.
+  `fifo` gives the order of before. Helpers are more threads that sleep while the workers keep up. A helper
+  takes requests only while four or more requests wait for each worker, or while a request waits 8 ms or
+  longer. The title's Submit and its status polls wake the helpers, because a worker that gets no
+  processor cannot. `SIMONE_DSTORAGE_HELPERS=0` starts none, as before. No request is read later, smaller
+  or less. The minute line of DirectStorage counts the requests that helpers ran. The effect on load times
+  and on frame times is not measured in a game run. No shader recompile follows from this change.
+- DirectStorage inflates zlib data with a decoder for whole buffers (the `libdeflater` crate, which builds
+  the libdeflate C library with the host C compiler). The size of the output of each request is known, so
+  each stream is inflated in one call. A stream that this decoder refuses goes to the streaming inflate of
+  before. New switch: `SIMONE_DSTORAGE_INFLATE=whole|streaming|check` (`whole` by default, read once).
+  `streaming` gives the inflate of before. `check` runs the two and compares the results, for tests. The
+  unit tests compare the two decoders on 480 streams and on damaged streams. The gain is not measured in
+  a game run: the `dstorage` line in the log gives the inflate time each minute. No shader recompile
+  follows from this change.
+- DirectStorage counts its requests in each build, and the log gets one INFO line a minute while requests
+  run (`dstorage, last 60 s: ...`). Before, only a diagnostics build counted them, so the log of a play
+  session said nothing about storage. The line gives: the requests and the MB by kind (plain, decoded,
+  from the decoded-result store, failed), the requests with a memory source, the inflate and BCPack time,
+  the hits, misses and MB put of the store, the busy time of the workers, the most requests that ran and
+  that waited, the staging refusals, and the time from Submit to a worker and from Submit to the status
+  entry (mean, worst, count). The counters are relaxed atomics with no lock and no list. The worker that
+  completes the first request after the minute is over writes the line, so a line after a quiet time covers
+  that time too and says its length. No switch is added. No shader recompile follows from this change.
+- New switch: `SIMONE_TITLE_PRIORITY_CAP=0|1` (on by default when the process has 12 usable processors or
+  fewer, read once at the first request). The title's `SetThreadPriority` calls now go through simone.
+  With the cap on, a request above "above normal" and below "time critical" becomes "above normal". Time
+  critical (the audio mixer of the title) and the lower levels stay as asked. The title asks for "highest"
+  for job threads that the frame does not wait for. On the console these threads have their own cores. On
+  a PC with few cores they take the processor from the threads that the frame waits for. `0` passes each
+  request to Windows unchanged, as before. The log says the mode at the first request and the count of
+  changed requests, at most one line a minute. The threads of simone that replay the command lists run at
+  normal priority, below the capped threads of the title. The effect on frame times is not measured in a
+  game run. No shader recompile follows from this change.
+- Audio: the commands of the audio decoder (Opus packets) now run on decoder threads of simone
+  (`simone-apu-0` and up). Before, the mixer thread of the title decoded each command when it queued the
+  command. An earlier profile showed that thread at about 0.7 of a core, with about a quarter of a core in
+  the decoder. A result is "pending" until its command ran. The results keep the order of the commands. All
+  commands of one stream go to the same thread. Each thread keeps one decode buffer, so a packet makes no
+  allocation (before, each packet made one of 23 or 46 KB). New switches:
+  `SIMONE_AUDIO_DECODE_THREAD` (on by default, `0` gives the earlier path on the mixer thread),
+  `SIMONE_AUDIO_DECODE_WORKERS` (1 to 8, by default 2 threads for 6 usable processors or fewer, 3 for 7 to
+  12, and 4 for more) and `SIMONE_AUDIO_DECODE_PRIORITY` (-2 to 2, by default above normal for 12 usable
+  processors or fewer, and highest for more). This is not tested with the title. A person must listen to
+  the radio in a vehicle and to a busy street. No shader recompile follows from this change.
+- New switch: `SIMONE_AUDIO_FTZ` (on by default, `0` turns it off). The audio threads of simone (the XMA
+  decoder thread and the Opus decoder threads) set flush-to-zero and denormals-are-zero in their MXCSR
+  register. The reverb sets the two bits for the time of one block on the thread of the title and then puts
+  the value of that thread back. A sound tail that decays to very small numbers then costs no extra CPU
+  time. A flushed value is below 1e-38 of full scale. No shader recompile follows from this change.
+- New switch: `SIMONE_AUDIO_PRIORITY` (-2 to 2, by default 2, `0` turns it off). A thread of the title that
+  does audio work with a deadline in simone (reverb blocks, decoder commands, coprocessor commands) at a
+  lower priority gets this priority. simone never lowers a priority, so a mixer thread at time critical
+  stays there. At most 4 threads are raised. One log line for each such thread and each kind of work shows
+  the thread id and the priority. This is not tested with the title. No shader recompile follows from this
+  change.
+- New log line "audio, last minute" at INFO in every build, one each minute while audio work runs. It
+  shows if audio was late. For the Opus decoder: the thread count (`opus_threads`, 0 means the thread of
+  the title), commands, packets, decode time, the longest decode, the longest time from a queued command
+  to its result (`opus_wait_max_us`), the most commands that waited (`opus_pending_max`), results that the
+  title asked for before their command ran (`opus_late`), and commands refused for a full stream queue
+  (`opus_queue_full`). For the XMA decoder: passes, time, passes of 4 ms or more, the longest pass, the most
+  voices, wake-ups that the thread answered more than 5 ms late (`xma_wake_late`) and the longest such time,
+  the reads of the title, and reads that left an output ring empty with input still there
+  (`xma_rings_dry`). For the reverb: streams, blocks, time, the longest block, blocks of 10 ms or more,
+  the most partitions, submits that came more than a block and a half after the one before
+  (`reverb_late`) and the longest such gap. Last: coprocessor messages lost to a full queue. The counters
+  are relaxed atomics and take no lock. No shader recompile follows from this change.
+- New switch: `SIMONE_FRAME_CAP=<fps>` (a whole number from 15 to 60, not set by default, read once). It
+  holds the frame clock to at most that many frames a second. The wait for a frame event sleeps until the
+  next tick, with no spin, so the CPU and the card idle between frames. It works with values that the
+  title's `frame_rate` setting does not offer, for example 20 or 24. A title that asks for a longer frame
+  interval keeps it. No shader recompile follows from this change.
+- New switch: `SIMONE_CPU_RESERVE=<n>` (0 to 64, `0` by default, read once at the start). It leaves the
+  SMT siblings of the last `n` physical cores to Windows, with the process's affinity mask, so that the
+  desktop stays usable. At least 4 physical cores stay for the title. The pools of simone and the processor
+  count that the title reads (`GetSystemInfo`, `GetNativeSystemInfo`, `GetActiveProcessorCount`) follow
+  the mask. Before, `std::thread::available_parallelism` counted all processors of the machine, also with
+  a mask set. No shader recompile follows from this change.
+- New switch: `SIMONE_KEEP_RESIDENT` (on by default, `0` turns it off, or a size in MB). It gives the
+  process a hard minimum working set (a third of the physical memory), so that Windows does not empty the
+  working set when the window loses the focus or is minimised. In two runs the resident memory fell from
+  about 10,300 MB to about 2,100 MB, and the next frame took 36 to 53 s. `SIMONE_AUDIO_LOCK` keeps the
+  flags when it grows the quota. This is not tested with the title. No shader recompile follows from this
+  change.
+- New switches: `SIMONE_STREAM_BUDGET_ADAPT` (on by default, `0` turns it off, read once) and
+  `SIMONE_STREAM_BUDGET_MAX_MB=<MiB>` (not set by default: the title's own budget, read once). The stream
+  budget now follows the free memory of the card. Before, simone set the title's pool budget one time at
+  the start to one third of the card's budget (2396 MB on a card of 8 GB), and the value never changed.
+  In a session of 5.5 hours the pool was full at this value almost all the time, and the kept textures
+  (a cache) used the remaining card memory. Now the start value is the same, and simone raises the pool
+  budget and the category budgets above 32 MiB in steps of 64 MiB. A step up needs 3 seconds in a row in
+  which the title was refused for the budget, the pool is full, and the card has room for the step and a
+  margin of 256 MiB below its target and reserve when the kept textures are dropped. No step is made in
+  the first 30 seconds after a load, a menu or a pause. simone never lowers the budget while the world
+  runs. If the card is over its target with no kept textures for 5 seconds, no step up is made for 60
+  seconds, and one step is given back in the next pause. The budget stays between the start value and
+  the title's own budget. An explicit `--stream-budget` stays fixed. Each change writes an INFO line
+  ("streamed memory: pool budget raised from A MB to B MB"), and the line "streamed memory, last minute"
+  shows the count of steps. The kept texture cache becomes smaller when the pool grows. This is not
+  tested with the title. No shader recompile follows from this change.
+- New log lines in every build, also in a release build: one time each minute, four lines at INFO show
+  the streamed memory. No switch is necessary. The line "streamed memory, last minute" shows the pager of
+  streamed memory: the memory in use, the budget, the title's own budget, the hand-outs, the memory given
+  back, the refusals for the budget, the maps undone, the refusals for room, the loans in a pause and the
+  seconds paused. The line "card memory, last minute" shows the system's budget, the memory in use, the
+  target, the reserve, the bytes by class, the kept textures, the free space in the texture heaps and
+  the seconds over the target. The line "mip textures, last minute" shows the reads, the reads not made,
+  the changes answered from a kept texture or from a shown texture, the changes not found, the MB
+  uploaded, the queued operations, the kept textures dropped, and the total time and the longest time
+  of `mips_send` and of `texture_drain` on the thread that submits. A new line "working set" below the
+  "memory:" line shows the working set, its peak and the page faults since the last line. Before, a
+  release log had none of these figures, because their lines were DEBUG lines. The counters are atomics.
+  The pager, the kept textures and the uploads work as before. No shader recompile follows from this
+  change.
 - New cargo profile `fast` (`cargo build --profile fast -p simone`): the release profile with fat LTO
   and one codegen unit. The release profile does not change. Build it with
   `RUSTFLAGS="-C target-cpu=x86-64-v3"` for a CPU with AVX2. New cargo feature `mimalloc` (off by
@@ -256,6 +424,51 @@ minutes at the next start). The shader fixes below cause it. The CVV option unde
   Without `SIMONE_CARD_TIMES` the cost is one read of a cached flag at each stage.
 
 ### Changed
+- The title thread priority cap (`SIMONE_TITLE_PRIORITY_CAP`) and the audio priority
+  (`SIMONE_AUDIO_PRIORITY`) now work together on one thread. The cap holds a request of the title for
+  "highest" at above normal until simone sees the thread do audio work with a deadline. Then simone raises
+  the thread to the audio priority and takes it out of the cap. A later request of the title for that
+  thread passes as asked, so the cap does not lower an audio thread again. A thread that simone finds at
+  the audio priority or above (a mixer at time critical) leaves the cap too. At most 8 threads leave the
+  cap. With `SIMONE_AUDIO_PRIORITY=0` no thread leaves it. The log has one line for each of the first
+  four requests that pass for an audio thread. No shader recompile follows from this change.
+- The DirectStorage world limit and the stream budget steps read one world probe
+  (`mousehook::world_runs`). Before, each had its own function with the same checks. The two always see
+  the same state now. No shader recompile follows from this change.
+- DirectStorage starts fewer workers by default. Before, it started one worker for each usable processor
+  (10 on a six-core PC with `SIMONE_CPU_RESERVE=1`), and in a burst of requests the workers took processor
+  time from the threads of the title. Now the count follows the usable processors and the installed
+  memory: at most 4 workers with 16 GB or less, 6 to 24 GB, 12 to 32 GB, 16 to 64 GB and 24 above. A
+  process with 12 usable processors or fewer gets at most 4 workers, or 6 with 24 GB of memory or more.
+  `SIMONE_DSTORAGE_WORKERS=<count>` still sets the count, and `SIMONE_DSTORAGE_WORKERS=all` gives the
+  count of before. The log says the count at INFO. A first load of a new area can be slower on a fast
+  NVMe drive. This is not measured in a game run. No shader recompile follows from this change.
+- `SIMONE_D3D12_DRED` has two modes now. `SIMONE_D3D12_DRED=1` (what `gpu_debug = on` in `options.ini`
+  sends) is the lean mode: Direct3D 12 keeps the page-fault record only. On a device removal the log gives
+  the faulting GPU address and the names of the objects there, and it says that the full mode gives more.
+  It does not name the command at which each list stopped. `SIMONE_D3D12_DRED=full` gives the behaviour of
+  before: the auto-breadcrumbs for each command of each list, and one marker for each draw and dispatch of
+  the title. Before, each value of the switch turned the full data on, and each draw and dispatch made a
+  text, a marker command and a lock (several thousand a frame in the world). Set `full` before you
+  reproduce a device removal for a report. A diagnostics build with `SIMONE_GPU_TIMING` notes its commands
+  in the two modes, as before. The gain in frame time was not measured in a game run. No shader recompile
+  follows from this change.
+- Audio: the convolution reverb costs less CPU time on the audio thread of the title. The transform and
+  the sums of the partitions now use separate rows of real and imaginary parts, so the compiler does 4 or 8
+  values in one instruction (AVX2 where the processor has it, without FMA). The output has the same bits
+  as before. Unit tests compare the new code with the earlier code bit for bit. Measured on one PC with
+  the play build: one block of 8 partitions takes 18 us (before: 48 us), 32 partitions 24 us (before:
+  56 us), 94 partitions 38 us (before: 82 us). No shader recompile follows from this change.
+- Audio: with `SIMONE_AUDIO_DECODE_THREAD=0` the mixer thread of the title decodes as before, but it now
+  also uses one decode buffer for each thread, so a packet makes no allocation. No shader recompile follows
+  from this change.
+- Pipeline recompile: yes, once (not a shader recompile). The compiled pipelines on disk are now kept in a
+  folder for each adapter and driver (`blobs-<16 hex digits>` of the PCI vendor id, the PCI device id and the
+  driver version) on native Windows. Every user makes the pipelines again once at the next start, in the
+  start-up hold. The old `blobs` folder is not used any more and can be deleted. After a driver update the
+  same happens again. Before, the driver refused each old blob (`D3D12_ERROR_DRIVER_VERSION_MISMATCH`),
+  the start-up hold passed over the pipelines that had an entry, and each one was compiled while a draw
+  waited (1 to 2.6 s each, stalls of 20 s). The first refused blob now gives a warning in the release log.
 - **The BCPack decode tables are no longer in the repository or in the exe.** simone reads them at
   run time from the file `bcpack-tables.bin`. The release package ships this file in its `bin\`
   folder, beside `simone.exe`. A self-built exe needs the file beside it. The new switch
@@ -358,6 +571,21 @@ minutes at the next start). The shader fixes below cause it. The CVV option unde
   the COM reference.
 
 ### Fixed
+- The `lod_scale` option of `settings.ini` and of the `F10` menu now keeps its value. Before, the
+  start-up of the title's level-of-detail system wrote 1 over the value at the start of a session, so
+  the option did nothing. simone now writes the value again after that start-up. The log shows a
+  "detail" line when this occurs. Game build 1.0.2.1 only. No shader recompile follows from this change.
+- Audio: a job thread of the title is no longer taken for an audio thread. The title sends its message
+  registrations to the audio coprocessor one time at its start, from a thread of its job pool. simone
+  counted that as audio work with a deadline. It raised that thread to the audio priority
+  (`SIMONE_AUDIO_PRIORITY`) and took it out of the title thread priority cap. Thus one job thread ran at
+  "highest" while the other job threads ran at above normal. Now only the commands that the mixer
+  sends in play count (flowgraphs, XMA commands). In a game run the log shows the two real audio threads
+  of the title at time critical, and simone leaves them as they are. No shader recompile follows from
+  this change.
+- Audio: if the XMA decoder thread does not start, the log now has an ERROR line. Before, there was no
+  line, and each wake-up call woke the calling thread of the title. `docs/environment-variables.md` now
+  has the row for `SIMONE_XMA_PRIORITY`. No shader recompile follows from this change.
 - NVIDIA and other 32-lane cards: sun shadows and reflections no longer show as coarse square
   blocks (stair-step shadow edges where a whole 16 x 16 pixel square was fully lit or fully
   shadowed). Nine compute shaders fell back to approximate translations that treat each half of

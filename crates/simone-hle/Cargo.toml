@@ -16,6 +16,7 @@ simone-formats.workspace = true
 simone-game.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
+libdeflater.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 simone-tracy.workspace = true

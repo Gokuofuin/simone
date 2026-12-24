@@ -1646,7 +1646,8 @@ fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
 fn worker_count() -> usize {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // The processors of the process's affinity mask (`SIMONE_CPU_RESERVE` narrows it).
+    let logical = simone_core::cpu::usable_processors();
     let env_val = std::env::var("SIMONE_PRELOAD_THREADS")
         .or_else(|_| std::env::var("SIMONE_PRELOAD_CPU"))
         .ok();

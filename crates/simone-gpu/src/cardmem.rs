@@ -32,7 +32,9 @@
 //! - the title's own demand is left to the title, which bounds it by its
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
-//!   slowly, so nothing here moves it; the player can ask for coarser
+//!   slowly, so nothing here moves it (`crate::pager` steps a budget it
+//!   lowered up while the card has room, and down only in a pause); the
+//!   player can ask for coarser
 //!   streamed textures (the texture detail, [`ask_texture_drop`]), which the
 //!   title then streams by its own level choice;
 //! - the rest is required and is never refused.
@@ -303,6 +305,94 @@ pub(crate) fn add(what: usize, n: u64) {
     COUNT[what].fetch_add(n, Relaxed);
 }
 
+/// The card's bytes by class, in [`CLASSES`]' order, from the account `a`:
+/// `kept` bytes of the streamed pool are kept textures and so a cache, the
+/// free space of the layer's heaps on the card is nobody's and is with the
+/// cache, and what the system counts in use (`used`) and no pool names is
+/// with the required.
+pub(crate) fn by_class(a: &crate::hostmem::Account, kept: u64, used: u64) -> [u64; CLASSES.len()] {
+    let mut by = [0u64; CLASSES.len()];
+    for (pool, bytes) in a.largest(crate::hostmem::Place::Card) {
+        by[class(pool) as usize] += bytes;
+    }
+    let kept = kept.min(by[Class::TitleDemand as usize]);
+    by[Class::TitleDemand as usize] -= kept;
+    by[Class::Cache as usize] += kept + a.free[crate::hostmem::Place::Card as usize];
+    let named: u64 = by.iter().sum();
+    by[Class::Required as usize] += used.saturating_sub(named);
+    by
+}
+
+/// Seconds since the last minute line at which the use was over the target
+/// ([`second`]), and when that line was written.
+static OVER_SECONDS: AtomicU64 = AtomicU64::new(0);
+static MINUTE_GATE: crate::minute::Gate = crate::minute::Gate::new();
+
+/// The minute line's text: the figures `f`, the bytes by class, the kept
+/// textures' bytes, the free bytes inside the streamed textures' heaps, and
+/// the seconds of the minute with the use over the target.
+fn minute_text(
+    f: &Figures,
+    by: &[u64; CLASSES.len()],
+    kept: u64,
+    heap_free: u64,
+    over_seconds: u64,
+) -> String {
+    use crate::minute::mb;
+    let classes = CLASSES
+        .iter()
+        .map(|&(class, name)| format!("{name} {} MB", mb(by[class as usize])))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "card memory, last minute: budget {} MB{}, in use {} MB, target {} MB, reserve {} MB; by \
+         class: {classes}; kept textures {} MB, free in the texture heaps {} MB; over the target \
+         for {} s",
+        mb(f.budget),
+        if f.budget < f.system {
+            " (--card-budget)"
+        } else {
+            ""
+        },
+        mb(f.used),
+        mb(f.target()),
+        mb(f.reserve()),
+        mb(kept),
+        mb(heap_free),
+        over_seconds,
+    )
+}
+
+/// Once a second, in every build (`crate::hostmem::second`): counts a second
+/// with the use over the target, and once a minute says the card's memory
+/// at INFO (a release build's log has no other word of it). The figures are
+/// the frame's ([`figures`]); the account is atomics and the allocator's own
+/// counts (`crate::hostmem::now`); the kept textures' bytes are the copy
+/// the mip handles keep for readers without their lock
+/// (`crate::mips::kept_now`).
+pub(crate) fn second() {
+    let f = figures();
+    if f.is_some_and(|f| f.used > f.target()) {
+        OVER_SECONDS.fetch_add(1, Relaxed);
+    }
+    if MINUTE_GATE.due(crate::host::now_ms()).is_none() {
+        return;
+    }
+    let over = OVER_SECONDS.swap(0, Relaxed);
+    let Some(f) = f else {
+        tracing::info!(
+            "card memory, last minute: the system reports no figures, so nothing is bounded"
+        );
+        return;
+    };
+    let a = crate::hostmem::now();
+    let kept = crate::mips::kept_now();
+    tracing::info!(
+        "{}",
+        minute_text(&f, &by_class(&a, kept, f.used), kept, a.streamed_free, over)
+    );
+}
+
 /// The budget's part of the account's line (`crate::hostmem` `line`), with
 /// `kept` bytes of kept textures and the account `a`; the counts are since
 /// the last call.
@@ -312,17 +402,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let Some(f) = figures() else {
         return "; the card's budget: the system reports no figures, so nothing is bounded".to_owned();
     };
-    let mut by = [0u64; CLASSES.len()];
-    for (pool, bytes) in a.largest(crate::hostmem::Place::Card) {
-        by[class(pool) as usize] += bytes;
-    }
-    // The kept textures are the streamed pool's cache; the heaps' free
-    // space is nobody's.
-    let kept = kept.min(by[Class::TitleDemand as usize]);
-    by[Class::TitleDemand as usize] -= kept;
-    by[Class::Cache as usize] += kept + a.free[crate::hostmem::Place::Card as usize];
-    let named: u64 = by.iter().sum();
-    by[Class::Required as usize] += f.used.saturating_sub(named);
+    let by = by_class(a, kept, f.used);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
@@ -351,4 +431,81 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hostmem::{Account, POOLS, Place};
+
+    const MIB: u64 = 1 << 20;
+
+    /// An account with `bytes` on the card in each named pool, and `free`
+    /// bytes free in the layer's heaps there.
+    fn account(on_card: &[(Pool, u64)], free: u64) -> Account {
+        let mut pools = [[0u64; 2]; POOLS.len()];
+        for &(pool, bytes) in on_card {
+            pools[pool as usize][Place::Card as usize] = bytes;
+        }
+        Account {
+            pools,
+            free: [free, 0],
+            streamed_free: free,
+        }
+    }
+
+    #[test]
+    fn kept_textures_and_free_heap_space_are_cache_and_the_unnamed_is_required() {
+        let a = account(
+            &[
+                (Pool::Streamed, 3000 * MIB),
+                (Pool::Copies, 400 * MIB),
+                (Pool::Textures, 900 * MIB),
+            ],
+            200 * MIB,
+        );
+        // 3000 streamed of which 1000 kept; 5200 in use by the system.
+        let by = by_class(&a, 1000 * MIB, 5200 * MIB);
+        assert_eq!(by[Class::Cache as usize], 1200 * MIB);
+        assert_eq!(by[Class::Placeable as usize], 400 * MIB);
+        assert_eq!(by[Class::TitleDemand as usize], 2000 * MIB);
+        // 900 named, and 5200 - (1200 + 400 + 2000 + 900) = 700 that no pool names.
+        assert_eq!(by[Class::Required as usize], 1600 * MIB);
+        assert_eq!(by.iter().sum::<u64>(), 5200 * MIB);
+    }
+
+    #[test]
+    fn kept_bytes_never_pass_the_streamed_pool_and_a_low_system_count_adds_nothing() {
+        let a = account(&[(Pool::Streamed, 100 * MIB)], 0);
+        let by = by_class(&a, 500 * MIB, 50 * MIB);
+        assert_eq!(by[Class::Cache as usize], 100 * MIB);
+        assert_eq!(by[Class::TitleDemand as usize], 0);
+        assert_eq!(by[Class::Required as usize], 0);
+    }
+
+    #[test]
+    fn the_minute_line_says_the_figures_the_classes_and_the_seconds_over() {
+        let f = Figures {
+            budget: 7188 * MIB,
+            system: 7188 * MIB,
+            used: 6300 * MIB,
+        };
+        let by = [1200 * MIB, 400 * MIB, 2000 * MIB, 2700 * MIB];
+        assert_eq!(
+            minute_text(&f, &by, 1000 * MIB, 200 * MIB, 3),
+            "card memory, last minute: budget 7188 MB, in use 6300 MB, target 6738 MB, reserve 449 \
+             MB; by class: cache 1200 MB, placeable 400 MB, the title's streaming 2000 MB, \
+             required 2700 MB; kept textures 1000 MB, free in the texture heaps 200 MB; over the \
+             target for 3 s"
+        );
+        // A budget the launch named is said.
+        let f = Figures {
+            budget: 6000 * MIB,
+            ..f
+        };
+        assert!(
+            minute_text(&f, &by, 0, 0, 0)
+                .starts_with("card memory, last minute: budget 6000 MB (--card-budget), ")
+        );
+    }
 }

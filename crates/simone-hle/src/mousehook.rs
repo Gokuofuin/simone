@@ -281,6 +281,15 @@ fn paused_for_streaming() -> bool {
     matches!(menu_or_paused_cause(), Some(cause) if cause != "no_local_player")
 }
 
+/// Whether the world runs: a player is in it and the title shows no menu, map, pause, front-end or
+/// modal screen, and it is not before the world (a load). Never true for another build, whose state
+/// cannot be read. The one world probe: `simone_gpu::pager` steps a lowered stream budget up only
+/// while it is true, and the DirectStorage world limit (`modules::dstorage::world`) holds workers back
+/// only while it is true, so the two always see the same state.
+pub fn world_runs() -> bool {
+    READ_BASE.load(Ordering::Acquire) != 0 && menu_or_paused_cause().is_none()
+}
+
 /// The first check that makes [`is_menu_or_paused`] true, or `None`.
 pub fn menu_or_paused_cause() -> Option<&'static str> {
     let base = READ_BASE.load(Ordering::Acquire);
@@ -562,6 +571,8 @@ pub unsafe fn install(base: usize) {
     // The pager lends past a lowered stream budget while the title is on a menu or the map (not while it
     // loads, before there is a player).
     simone_gpu::pager::set_paused_probe(paused_for_streaming);
+    // The pager steps a lowered stream budget up only while the world runs.
+    simone_gpu::pager::set_world_probe(world_runs);
     if !mnk::native_mouse_allowed() {
         tracing::info!("mouse and keyboard: native mouse camera off (SIMONE_NATIVE_MOUSE=0)");
         return;

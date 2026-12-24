@@ -166,6 +166,16 @@ fn paused_now() -> bool {
 pub fn set_paused_probe(paused: fn() -> bool) {
     let _ = PAUSED.set(paused);
 }
+
+/// Whether the world runs: a player is in it and the title shows no menu, pause, map, front-end or
+/// modal screen (`simone_hle` mousehook), registered with [`set_world_probe`]. Not registered: the
+/// pool budget takes no step ([`budget_step`]).
+static WORLD: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Registers the question whether the world runs (a player in it, no menu and no pause).
+pub fn set_world_probe(world: fn() -> bool) {
+    let _ = WORLD.set(world);
+}
 /// The arena's start and length, from [`open`].
 static ARENA: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// The length of the reservation [`open`] was given, which the title is told as its windows'
@@ -265,10 +275,6 @@ fn lower_budget() {
         );
         return;
     }
-    // Categories of 32 MiB or less keep the title's budget: lowering them in the pool's ratio (16, 8, 16 and 1 MB
-    // to about half) gained some 20 MB and starved what the map and the interface stream (a map that never
-    // finished loading, upstream issue 376; oloStar1337's analysis there).
-    const SMALL_CATEGORY: u64 = 32 << 20;
     let mut protected = 0;
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
@@ -278,14 +284,11 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = if c[0] <= SMALL_CATEGORY {
-                protected += usize::from(c[0] != 0);
-                c[0]
-            } else {
-                ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
-            };
+            protected += usize::from(c[0] != 0 && c[0] <= SMALL_CATEGORY);
+            c[1] = category_budget(c[0], own, asked);
             at.write_volatile(c[1]);
         }
+        OWN_CATEGORIES[i].store(c[0], Relaxed);
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
@@ -299,6 +302,323 @@ fn lower_budget() {
         mb(0),
         mb(1)
     );
+    // The budget the layer chose follows the card's free memory from here on ([`budget_step`]); one
+    // the launch asked for stands as asked.
+    let adapt = std::env::var("SIMONE_STREAM_BUDGET_ADAPT").ok();
+    if (ASKED.load(Relaxed) & !0xFFFF) != 0 || !adapt_on(adapt.as_deref()) {
+        return;
+    }
+    let cap = step_cap(
+        std::env::var("SIMONE_STREAM_BUDGET_MAX_MB").ok().as_deref(),
+        own,
+    );
+    *stepper() = Some(Stepper {
+        start: asked,
+        own,
+        cap,
+        ..Stepper::default()
+    });
+    ADAPT.store(true, Relaxed);
+    tracing::info!(
+        "streamed memory: the pool budget follows the card's free memory: steps of {} MB up from \
+         {} MB to at most {} MB while the title is refused and the card has room \
+         (SIMONE_STREAM_BUDGET_ADAPT=0 holds it; SIMONE_STREAM_BUDGET_MAX_MB sets the most)",
+        STEP >> 20,
+        asked >> 20,
+        cap.min(own) >> 20
+    );
+}
+
+/// Categories of 32 MiB or less keep the title's budget: lowering them in the pool's ratio (16, 8,
+/// 16 and 1 MB to about half) gained some 20 MB and starved what the map and the interface stream
+/// (a map that never finished loading, upstream issue 376; oloStar1337's analysis there).
+const SMALL_CATEGORY: u64 = 32 << 20;
+
+/// A category's budget under a pool budget of `pool`, where the title's own are `own` for the
+/// category and `own_pool` for the pool: the title's in the pools' ratio, a multiple of 64 KiB; a
+/// category of [`SMALL_CATEGORY`] or less keeps the title's ([`lower_budget`],
+/// [`Locked::apply_pending`]).
+fn category_budget(own: u64, own_pool: u64, pool: u64) -> u64 {
+    if own <= SMALL_CATEGORY || own_pool == 0 {
+        return own;
+    }
+    ((u128::from(own) * u128::from(pool) / u128::from(own_pool)) as u64).min(own) & !0xFFFF
+}
+
+// --------------------------------------------------------------------------- The pool budget that
+// follows the card's free memory.
+//
+// [`lower_budget`] sets a third of the card's budget at the start, a fixed estimate of what the
+// title's other memory and the layer's heaps leave. A session of five and a half hours on a card of
+// 8 GB had the pool full at that budget nearly all the time, while the kept textures (a cache the
+// layer drops at once, `crate::mips` `Store::trim`) filled the rest of the card. So the budget is
+// stepped up while the title is refused and the card has room beside all that is no cache, a step
+// at a time, each step waiting until the pool is full again so that the card's cost of the step
+// before is in the system's count.
+//
+// It is never stepped down while the world runs (`crate::cardmem`'s module comment: a budget
+// stepped down there had the title retry refused loads tens of thousands of times a frame). A card
+// found over its target with nothing kept stops the steps up for a while, and one step is given
+// back at the next pause, where the title evicts back under the budget anyway (the loan's end,
+// [`Locked::refuses`]).
+//
+// The decision ([`next_budget`]) is made once a second on the submitting thread ([`budget_step`]),
+// from figures that thread already reads; the budgets are written under the title's lock at the
+// next hand-out or release ([`Locked::apply_pending`]), which hold it anyway. The title reads the
+// pool's budget and, through a getter, the category budgets from its globals at every use (none is
+// copied at its init), so both take effect at once.
+
+/// One step of the pool budget.
+const STEP: u64 = 64 << 20;
+/// The room on the card a step up must leave beside itself ([`Look::room`]).
+const STEP_MARGIN: u64 = 256 << 20;
+/// The looks in a row (one a second) at which a step up must be wanted before it is made.
+const STEP_UP_LOOKS: u32 = 3;
+/// The looks in a row with the card over its target and nothing kept at which the stepper backs
+/// off, and the looks it then makes no step up.
+const OVER_LOOKS: u32 = 5;
+const BACK_OFF_LOOKS: u32 = 60;
+/// The looks in a row with the world running before a step up: after the start, a load, a menu or a
+/// pause, when the card's use still moves (the loan's eviction, the world's own memory).
+const SETTLE_LOOKS: u32 = 30;
+
+/// Whether the budget is stepped ([`lower_budget`] armed [`STEPPER`]).
+static ADAPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The title's own category budgets, before [`lower_budget`] lowered them.
+static OWN_CATEGORIES: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
+/// Hand-outs refused for the budget since the start (the frame counts are taken every second by
+/// [`line`]).
+static REFUSED_EVER: AtomicU64 = AtomicU64::new(0);
+/// The frame and the clock (`crate::host::now_ms`) of the stepper's last look.
+static STEP_FRAME: AtomicU64 = AtomicU64::new(0);
+static STEP_AT: AtomicU64 = AtomicU64::new(0);
+/// A pool budget the stepper decided, to be written under the title's lock
+/// ([`Locked::apply_pending`]); 0: none. With it, for the line: whether it is a step up, and the
+/// card's room, the kept bytes and the refusals of the look that decided it.
+static PENDING: AtomicU64 = AtomicU64::new(0);
+static PENDING_WHY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Steps up, steps down and back-offs since the start, for the minute line.
+static STEPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The stepper's state between looks; none while the budget is not stepped.
+static STEPPER: Mutex<Option<Stepper>> = Mutex::new(None);
+
+fn stepper() -> std::sync::MutexGuard<'static, Option<Stepper>> {
+    STEPPER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `SIMONE_STREAM_BUDGET_ADAPT`: on unless it is `0`.
+fn adapt_on(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// `SIMONE_STREAM_BUDGET_MAX_MB=<n>`: the most the pool budget is stepped up to, in bytes, a
+/// multiple of 64 KiB and never above the title's own (`own`); not set, or not a number: the
+/// title's own.
+fn step_cap(value: Option<&str>, own: u64) -> u64 {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(mb) => (mb.min(1 << 20) << 20).min(own) & !0xFFFF,
+        None => own,
+    }
+}
+
+/// What the stepper keeps between looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Stepper {
+    /// The budget [`lower_budget`] set (never stepped below), the title's own (never stepped above)
+    /// and the most the switch allows ([`step_cap`]).
+    start: u64,
+    own: u64,
+    cap: u64,
+    /// Looks in a row with the world running, with a step up wanted, and with the card over its
+    /// target and nothing kept.
+    world: u32,
+    wanted: u32,
+    over: u32,
+    /// Looks left without a step up after a back-off, and whether a step down is owed at the next
+    /// pause.
+    hold: u32,
+    owed: bool,
+    /// [`REFUSED_EVER`] at the last look.
+    refused_seen: u64,
+}
+
+/// The card's memory at a look, in bytes (`crate::cardmem` `Figures`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Card {
+    target: u64,
+    reserve: u64,
+    used: u64,
+}
+
+/// What the stepper looks at, once a second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Look {
+    /// The title's pool budget and its count of the pool's use.
+    budget: u64,
+    used: u64,
+    /// The card's memory; none: the system reports no figures.
+    card: Option<Card>,
+    /// Bytes of kept textures (a cache: dropped at once for room) and free bytes inside the
+    /// streamed textures' heaps (on the card and taken by nothing).
+    kept: u64,
+    heap_free: u64,
+    /// Hand-outs refused for the budget since the last look.
+    refused: u64,
+    /// The title is on a menu, the map or a pause with a player in the world (the loan's state),
+    /// and the world runs (a player in it, nothing of that shown).
+    paused: bool,
+    world: bool,
+}
+
+impl Look {
+    /// The card's memory that is free once the layer dropped all of its cache: what is under the
+    /// target and its reserve and is taken by nothing but kept textures and the heaps' free space.
+    /// None with no figures.
+    fn room(&self) -> Option<u64> {
+        let c = self.card?;
+        let taken = c
+            .used
+            .saturating_sub(self.kept)
+            .saturating_sub(self.heap_free);
+        Some(c.target.saturating_sub(c.reserve).saturating_sub(taken))
+    }
+}
+
+/// What a look decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    /// The budget stays.
+    Hold,
+    /// The budget is stepped up, or down in a pause, to this.
+    Up(u64),
+    Down(u64),
+}
+
+/// The stepper's decision at a look `l`, with its state `s` moved on. The rules, all of them:
+/// - A step is [`STEP`], to a multiple of 64 KiB, never above the smaller of the title's own budget
+///   and the cap and never below the start.
+/// - Up only while the world runs and has run for [`SETTLE_LOOKS`], and only when for
+///   [`STEP_UP_LOOKS`] looks in a row: the title was refused for the budget, the pool is full to
+///   within a step, and the card has room for the step and [`STEP_MARGIN`] ([`Look::room`]).
+/// - The card over its target with nothing kept for [`OVER_LOOKS`] looks in a row: no step up for
+///   [`BACK_OFF_LOOKS`] (the look that finds it leaves `s.hold` at that), and, if the budget is
+///   above the start, a step down is owed.
+/// - Down only in a pause, one step for each time it is owed; no step up while one is owed.
+/// - Never down while the world runs.
+fn next_budget(s: &mut Stepper, l: &Look) -> Decision {
+    s.hold = s.hold.saturating_sub(1);
+    let over = l.kept == 0 && l.card.is_some_and(|c| c.used > c.target);
+    s.over = if over { s.over + 1 } else { 0 };
+    if s.over >= OVER_LOOKS {
+        s.over = 0;
+        s.hold = BACK_OFF_LOOKS;
+        s.owed |= l.budget > s.start;
+    }
+    if l.paused || !l.world {
+        (s.world, s.wanted) = (0, 0);
+        if l.paused && s.owed {
+            s.owed = false;
+            if l.budget > s.start {
+                return Decision::Down((l.budget.saturating_sub(STEP).max(s.start)) & !0xFFFF);
+            }
+        }
+        return Decision::Hold;
+    }
+    s.world = s.world.saturating_add(1);
+    let wanted = l.refused > 0
+        && l.used.saturating_add(STEP) >= l.budget
+        && l.budget.saturating_add(STEP) <= s.own.min(s.cap)
+        && l.room().is_some_and(|room| room >= STEP + STEP_MARGIN);
+    let may = s.hold == 0 && !s.owed && s.world >= SETTLE_LOOKS;
+    s.wanted = if wanted && may { s.wanted + 1 } else { 0 };
+    if s.wanted >= STEP_UP_LOOKS {
+        s.wanted = 0;
+        return Decision::Up((l.budget + STEP) & !0xFFFF);
+    }
+    Decision::Hold
+}
+
+/// The stepper's look, from every submission (`crate::mips::submission`, with the kept textures'
+/// bytes it read under its own lock): at most one a second, and nothing but two atomic loads at the
+/// others. The figures are the frame's (`crate::cardmem::figures`), the allocator's own count of
+/// its heaps (`crate::texheap::bytes`) and the title's counters read as the frame line reads them;
+/// no lock of the title's is taken here. A step decided is left for the next hand-out or release to
+/// write ([`PENDING`]).
+pub(crate) fn budget_step(kept: u64) {
+    if !ADAPT.load(Relaxed) {
+        return;
+    }
+    // (The clock is read once a frame, not once a submission.)
+    let frame = crate::frame::current();
+    if STEP_FRAME.load(Relaxed) == frame {
+        return;
+    }
+    STEP_FRAME.store(frame, Relaxed);
+    let now = crate::host::now_ms();
+    let at = STEP_AT.load(Relaxed);
+    if now < at + 1000 || STEP_AT.compare_exchange(at, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    // One decided and not yet written: the next look is after it took effect.
+    if PENDING.load(Relaxed) != 0 {
+        return;
+    }
+    let Ok(mut guard) = STEPPER.try_lock() else {
+        return;
+    };
+    let Some(s) = guard.as_mut() else { return };
+    let t = title();
+    // SAFETY: the title's counters, eight bytes each in its image; read without its lock, as the
+    // frame line's.
+    let (used, budget) = unsafe {
+        (
+            (t.used as *const u64).read_volatile(),
+            (t.budget as *const u64).read_volatile(),
+        )
+    };
+    let ever = REFUSED_EVER.load(Relaxed);
+    let refused = ever.saturating_sub(std::mem::replace(&mut s.refused_seen, ever));
+    let paused = paused_now();
+    let look = Look {
+        budget,
+        used,
+        card: crate::cardmem::figures().map(|f| Card {
+            target: f.target(),
+            reserve: f.reserve(),
+            used: f.used,
+        }),
+        kept,
+        heap_free: crate::texheap::bytes().map_or(0, |[heaps, taken]| heaps.saturating_sub(taken)),
+        refused,
+        paused,
+        world: !paused && WORLD.get().is_some_and(|world| world()),
+    };
+    let decision = next_budget(s, &look);
+    // (The look that backs off leaves the hold whole.)
+    let (backed_off, owed, room) = (s.hold == BACK_OFF_LOOKS, s.owed, look.room().unwrap_or(0));
+    drop(guard);
+    if backed_off {
+        STEPS[2].fetch_add(1, Relaxed);
+        tracing::info!(
+            "streamed memory: the card is over its target with no kept textures (in use {} MB, \
+             target {} MB); no pool budget step up for {BACK_OFF_LOOKS} s{} (pool budget {} MB)",
+            look.card.map_or(0, |c| c.used) >> 20,
+            look.card.map_or(0, |c| c.target) >> 20,
+            if owed || matches!(decision, Decision::Down(_)) {
+                ", and one step down in a pause"
+            } else {
+                ""
+            },
+            budget >> 20
+        );
+    }
+    if let Decision::Up(to) | Decision::Down(to) = decision {
+        PENDING_WHY[0].store(room, Relaxed);
+        PENDING_WHY[1].store(kept, Relaxed);
+        PENDING_WHY[2].store(refused, Relaxed);
+        PENDING.store(to, Relaxed);
+    }
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -399,6 +719,52 @@ impl Locked {
             tracing::info!(in_use_mb = self.used() >> 20, budget_mb = budget >> 20, loan_mb = PAUSE_LOAN >> 20, "streamed memory: the title is paused with the pool full; lending past the budget");
         }
         false
+    }
+    /// Writes the pool budget the stepper decided ([`PENDING`]) and the category budgets in its
+    /// ratio, under the title's lock this holds: each an aligned eight bytes the title reads at its
+    /// next use. Said.
+    fn apply_pending(&self) {
+        if PENDING.load(Relaxed) == 0 {
+            return;
+        }
+        let (to, from, own) = (
+            PENDING.swap(0, Relaxed),
+            self.budget(),
+            OWN_BUDGET.load(Relaxed),
+        );
+        if to == 0 || to == from || own == 0 || to > own {
+            return;
+        }
+        for (i, category) in OWN_CATEGORIES.iter().enumerate() {
+            let at = (self.0.categories + i * 8) as *mut u64;
+            // SAFETY: the title's ten budgets, eight bytes each, in its mapped image.
+            unsafe { at.write_volatile(category_budget(category.load(Relaxed), own, to)) };
+        }
+        // SAFETY: the title's pool budget, eight bytes in its image, as `lower_budget` writes it.
+        unsafe { (self.0.budget as *mut u64).write_volatile(to) };
+        let [room, kept, refused] = [0, 1, 2].map(|i| PENDING_WHY[i].load(Relaxed));
+        if to > from {
+            STEPS[0].fetch_add(1, Relaxed);
+            tracing::info!(
+                "streamed memory: pool budget raised from {} MB to {} MB (card room {} MB, kept {} \
+                 MB, refused {} in the last second)",
+                from >> 20,
+                to >> 20,
+                room >> 20,
+                kept >> 20,
+                refused
+            );
+        } else {
+            STEPS[1].fetch_add(1, Relaxed);
+            tracing::info!(
+                "streamed memory: pool budget lowered from {} MB to {} MB in a pause (the card was \
+                 over its target; card room {} MB, kept {} MB)",
+                from >> 20,
+                to >> 20,
+                room >> 20,
+                kept >> 20
+            );
+        }
     }
     fn starve(&self) {
         // SAFETY: the title's flag, a byte in its image.
@@ -750,6 +1116,7 @@ impl State {
         }
         if t.refuses(PAGE as u64) {
             add(REFUSED_BUDGET, 1);
+            REFUSED_EVER.fetch_add(1, Relaxed);
             return None;
         }
         self.settle();
@@ -853,6 +1220,8 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let t = Locked::take();
+    t.apply_pending();
+    let before = t.used();
     // SAFETY: the map's header and chunks, by the contract.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
     let count = virtuals + physicals;
@@ -874,6 +1243,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     if t.refuses(total) {
         t.starve();
         add(REFUSED_BUDGET, 1);
+        REFUSED_EVER.fetch_add(1, Relaxed);
         return false;
     }
     let mut g = state();
@@ -923,6 +1293,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         }
     }
     t.peak();
+    add(MAPS_OUT, 1);
+    add(MAPS_OUT_BYTES, t.used().saturating_sub(before));
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
@@ -944,6 +1316,8 @@ fn slots_for(size: u64) -> u32 {
 /// As [`alloc_map`].
 pub unsafe fn free_map(map: *mut u8) {
     let t = Locked::take();
+    t.apply_pending();
+    let before = t.used();
     // SAFETY: the map's header, by the contract.
     let (mut virtuals, physicals, kept) =
         unsafe { (usize::from(map.read()), usize::from(map.add(1).read()), map.add(2).cast::<u16>().read_unaligned()) };
@@ -988,6 +1362,8 @@ pub unsafe fn free_map(map: *mut u8) {
             crate::texevents::unmapped(at, bytes as usize);
         }
     }
+    add(MAPS_BACK, 1);
+    add(MAPS_BACK_BYTES, before.saturating_sub(t.used()));
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
@@ -1075,7 +1451,13 @@ const SYSTEM_NS: usize = 24;
 /// the nanoseconds in them.
 const IN_FLIGHT_ASKS: usize = 25;
 const IN_FLIGHT_NS: usize = 26;
-const COUNTS: usize = 27;
+/// Maps handed out whole and maps given back, and the bytes the title's
+/// count moved by for them (the minute line's).
+const MAPS_OUT: usize = 27;
+const MAPS_OUT_BYTES: usize = 28;
+const MAPS_BACK: usize = 29;
+const MAPS_BACK_BYTES: usize = 30;
+const COUNTS: usize = 31;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
@@ -1086,13 +1468,130 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }
 
+/// The frame counts summed since the last minute line, and of that time the
+/// milliseconds the title was paused (by the look at every [`line`]).
+static MINUTE: crate::minute::Sums<COUNTS> = crate::minute::Sums::new();
+static MINUTE_GATE: crate::minute::Gate = crate::minute::Gate::new();
+static PAUSED_MS: AtomicU64 = AtomicU64::new(0);
+/// When [`minute`] last ran, by `crate::host::now_ms` (0: not yet), and
+/// [`LOANS`] at the last minute line.
+static LINE_AT: AtomicU64 = AtomicU64::new(0);
+static LOANS_SAID: AtomicU64 = AtomicU64::new(0);
+
+/// What a minute line says: the milliseconds it covers, the title's count
+/// and budgets now (bytes), and the sums of the time covered.
+#[derive(Debug, Clone, Copy, Default)]
+struct Minute {
+    ms: u64,
+    used: u64,
+    budget: u64,
+    /// The title's own pool budget (the budget where it was not lowered).
+    own: u64,
+    out: u64,
+    out_bytes: u64,
+    back: u64,
+    back_bytes: u64,
+    refused_budget: u64,
+    refused_maps: u64,
+    refused_room: u64,
+    loans: u64,
+    paused_ms: u64,
+    /// The pool budget's steps up, steps down and back-offs since the start ([`STEPS`]).
+    steps: [u64; 3],
+}
+
+/// The minute line's text.
+fn minute_text(m: &Minute) -> String {
+    use crate::minute::{a_second, mb};
+    format!(
+        "streamed memory, last minute: in use {} MB of budget {} MB (the title's own {} MB), \
+         hand-outs {} ({} MB), given back {} ({} MB), refused for the budget {} ({:.1} a second), \
+         maps undone {}, refused for room {}, loans {}, paused {} s; budget steps since the start: \
+         {} up, {} down, {} back-offs",
+        mb(m.used),
+        mb(m.budget),
+        mb(m.own),
+        m.out,
+        mb(m.out_bytes),
+        m.back,
+        mb(m.back_bytes),
+        m.refused_budget,
+        a_second(m.refused_budget, m.ms),
+        m.refused_maps,
+        m.refused_room,
+        m.loans,
+        m.paused_ms / 1000,
+        m.steps[0],
+        m.steps[1],
+        m.steps[2],
+    )
+}
+
+/// Every build's minute line: the frame counts `raw` join the minute's
+/// sums, and once a minute the sums are said at INFO (a release build's log
+/// has no other word of what the allocator refused). No lock: the title's
+/// counters are read as the frame line reads them.
+fn minute(raw: &[u64; COUNTS]) {
+    for (i, &n) in raw.iter().enumerate() {
+        if n != 0 {
+            MINUTE.add(i, n);
+        }
+    }
+    let now = crate::host::now_ms().max(1);
+    let before = LINE_AT.swap(now, Relaxed);
+    // The time since the last look is paused time if the title is paused now.
+    if before != 0 && paused_now() {
+        PAUSED_MS.fetch_add(now.saturating_sub(before), Relaxed);
+    }
+    let Some(ms) = MINUTE_GATE.due(now) else {
+        return;
+    };
+    let s = MINUTE.take();
+    let t = title();
+    // SAFETY: the title's counters, eight bytes each in its image; read
+    // without its lock, for the log.
+    let (used, budget) = unsafe {
+        (
+            (t.used as *const u64).read_volatile(),
+            (t.budget as *const u64).read_volatile(),
+        )
+    };
+    let loans = LOANS.load(Relaxed);
+    let own = match OWN_BUDGET.load(Relaxed) {
+        0 => budget,
+        own => own,
+    };
+    tracing::info!(
+        "{}",
+        minute_text(&Minute {
+            ms,
+            used,
+            budget,
+            own,
+            out: s[MAPS_OUT],
+            out_bytes: s[MAPS_OUT_BYTES],
+            back: s[MAPS_BACK],
+            back_bytes: s[MAPS_BACK_BYTES],
+            refused_budget: s[REFUSED_BUDGET],
+            refused_maps: s[REFUSED_MAPS],
+            refused_room: s[REFUSED_ROOM],
+            loans: loans.saturating_sub(LOANS_SAID.swap(loans, Relaxed)),
+            paused_ms: PAUSED_MS.swap(0, Relaxed),
+            steps: [0, 1, 2].map(|i| STEPS[i].load(Relaxed)),
+        })
+    );
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
-/// of title memory's mapping (`crate::host`).
+/// of title memory's mapping (`crate::host`); its counts join the minute
+/// line's sums first ([`minute`]).
 pub(crate) fn line(frames: f64) {
     if ARENA[1].load(Relaxed) == 0 {
         return;
     }
-    let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
+    let raw: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
+    minute(&raw);
+    let c: [f64; COUNTS] = raw.map(|n| n as f64 / frames);
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
@@ -1174,5 +1673,476 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn the_minute_line_says_megabytes_counts_and_the_refusal_rate() {
+        let text = minute_text(&Minute {
+            ms: 60_000,
+            used: 2394 * MIB,
+            budget: 2396 * MIB,
+            own: 3977 * MIB,
+            out: 1200,
+            out_bytes: 300 * MIB,
+            back: 1100,
+            back_bytes: 290 * MIB,
+            refused_budget: 90,
+            refused_maps: 2,
+            refused_room: 1,
+            loans: 7,
+            paused_ms: 12_999,
+            steps: [4, 1, 2],
+        });
+        assert_eq!(
+            text,
+            "streamed memory, last minute: in use 2394 MB of budget 2396 MB (the title's own 3977 \
+             MB), hand-outs 1200 (300 MB), given back 1100 (290 MB), refused for the budget 90 \
+             (1.5 a second), maps undone 2, refused for room 1, loans 7, paused 12 s; budget steps \
+             since the start: 4 up, 1 down, 2 back-offs"
+        );
+    }
+
+    const MIB: u64 = 1 << 20;
+    const START: u64 = 2396 * MIB;
+    const OWN: u64 = 3977 * MIB;
+
+    /// A stepper as on a card of 8 GB: the start a third of the card's budget, no cap under the
+    /// title's own.
+    fn fresh() -> Stepper {
+        Stepper {
+            start: START,
+            own: OWN,
+            cap: OWN,
+            ..Stepper::default()
+        }
+    }
+
+    /// A stepper whose world has run long enough for a step up.
+    fn settled() -> Stepper {
+        Stepper {
+            world: SETTLE_LOOKS,
+            ..fresh()
+        }
+    }
+
+    /// The card with `room` bytes free beside what is no cache, when nothing is kept and no heap
+    /// has free space.
+    fn card_with_room(room: u64) -> Option<Card> {
+        let (target, reserve) = (6738 * MIB, 449 * MIB);
+        Some(Card {
+            target,
+            reserve,
+            used: target - reserve - room,
+        })
+    }
+
+    /// A look at which a step up from `budget` is wanted: the world runs, the title was refused,
+    /// the pool is full and the card has room (1089 MiB, most of it kept textures).
+    fn wanting(budget: u64) -> Look {
+        Look {
+            budget,
+            used: budget - MIB,
+            card: Some(Card {
+                target: 6738 * MIB,
+                reserve: 449 * MIB,
+                used: 6200 * MIB,
+            }),
+            kept: 900 * MIB,
+            heap_free: 100 * MIB,
+            refused: 12,
+            paused: false,
+            world: true,
+        }
+    }
+
+    /// The decisions of `n` looks at `l`.
+    fn looks(s: &mut Stepper, l: &Look, n: u32) -> Vec<Decision> {
+        (0..n).map(|_| next_budget(s, l)).collect()
+    }
+
+    fn all_hold(decisions: &[Decision]) -> bool {
+        decisions.iter().all(|&d| d == Decision::Hold)
+    }
+
+    #[test]
+    fn a_step_up_needs_a_settled_world_and_three_wanted_looks_in_a_row() {
+        let mut s = fresh();
+        let l = wanting(START);
+        // The world must run for SETTLE_LOOKS, then the step must be wanted at STEP_UP_LOOKS looks
+        // in a row.
+        let before = SETTLE_LOOKS + STEP_UP_LOOKS - 2;
+        assert!(all_hold(&looks(&mut s, &l, before)));
+        assert_eq!(next_budget(&mut s, &l), Decision::Up(START + STEP));
+        // The next step counts its looks from the start again, at the budget as it is then.
+        let l = wanting(START + STEP);
+        assert!(all_hold(&looks(&mut s, &l, STEP_UP_LOOKS - 1)));
+        assert_eq!(next_budget(&mut s, &l), Decision::Up(START + 2 * STEP));
+    }
+
+    #[test]
+    fn a_run_of_wanted_looks_that_breaks_starts_again() {
+        let mut s = settled();
+        let l = wanting(START);
+        assert!(all_hold(&looks(&mut s, &l, STEP_UP_LOOKS - 1)));
+        // One look with no refusal between.
+        assert_eq!(
+            next_budget(&mut s, &Look { refused: 0, ..l }),
+            Decision::Hold
+        );
+        assert!(all_hold(&looks(&mut s, &l, STEP_UP_LOOKS - 1)));
+        assert_eq!(next_budget(&mut s, &l), Decision::Up(START + STEP));
+    }
+
+    #[test]
+    fn no_step_up_without_refusals() {
+        let mut s = settled();
+        assert!(all_hold(&looks(
+            &mut s,
+            &Look {
+                refused: 0,
+                ..wanting(START)
+            },
+            20
+        )));
+    }
+
+    #[test]
+    fn no_step_up_while_the_pool_is_not_full() {
+        // The card's cost of the step before is in the system's count only once the pool is full
+        // again.
+        let mut s = settled();
+        let l = Look {
+            used: START - STEP - PAGE as u64,
+            ..wanting(START)
+        };
+        assert!(all_hold(&looks(&mut s, &l, 20)));
+        // Full to within a step: stepped.
+        let l = Look {
+            used: START - STEP,
+            ..l
+        };
+        assert_eq!(
+            looks(&mut s, &l, STEP_UP_LOOKS).last(),
+            Some(&Decision::Up(START + STEP))
+        );
+    }
+
+    #[test]
+    fn no_step_up_without_room_on_the_card_for_the_step_and_the_margin() {
+        let bare = Look {
+            kept: 0,
+            heap_free: 0,
+            ..wanting(START)
+        };
+        let mut s = settled();
+        let l = Look {
+            card: card_with_room(STEP + STEP_MARGIN - 1),
+            ..bare
+        };
+        assert!(all_hold(&looks(&mut s, &l, 20)));
+        // The system reports no figures: nothing says there is room.
+        assert!(all_hold(&looks(&mut s, &Look { card: None, ..bare }, 20)));
+        // Just the step and the margin: stepped.
+        let l = Look {
+            card: card_with_room(STEP + STEP_MARGIN),
+            ..bare
+        };
+        assert_eq!(
+            looks(&mut s, &l, STEP_UP_LOOKS).last(),
+            Some(&Decision::Up(START + STEP))
+        );
+    }
+
+    #[test]
+    fn the_room_is_what_is_under_the_target_and_its_reserve_once_the_cache_is_dropped() {
+        let card = Some(Card {
+            target: 6738 * MIB,
+            reserve: 449 * MIB,
+            used: 6500 * MIB,
+        });
+        let l = Look {
+            card,
+            kept: 0,
+            heap_free: 0,
+            ..wanting(START)
+        };
+        // 6500 in use is past the 6289 under the reserve: no room, and no underflow.
+        assert_eq!(l.room(), Some(0));
+        // Kept textures and the heaps' free space are the layer's to drop or to fill.
+        assert_eq!(
+            Look {
+                kept: 600 * MIB,
+                ..l
+            }
+            .room(),
+            Some(389 * MIB)
+        );
+        assert_eq!(
+            Look {
+                kept: 600 * MIB,
+                heap_free: 100 * MIB,
+                ..l
+            }
+            .room(),
+            Some(489 * MIB)
+        );
+        // More kept than in use (two counts read apart) does not underflow.
+        assert_eq!(
+            Look {
+                kept: 7000 * MIB,
+                ..l
+            }
+            .room(),
+            Some(6289 * MIB)
+        );
+        assert_eq!(Look { card: None, ..l }.room(), None);
+    }
+
+    #[test]
+    fn never_above_the_title_own_budget_or_the_cap() {
+        // A step that would pass the title's own budget is not made.
+        let mut s = settled();
+        assert!(all_hold(&looks(
+            &mut s,
+            &wanting(OWN - STEP + PAGE as u64),
+            20
+        )));
+        // One that ends at it is.
+        let mut s = Stepper {
+            own: START + 3 * STEP,
+            cap: u64::MAX,
+            ..settled()
+        };
+        assert_eq!(
+            looks(&mut s, &wanting(START + 2 * STEP), STEP_UP_LOOKS).last(),
+            Some(&Decision::Up(START + 3 * STEP))
+        );
+        assert!(all_hold(&looks(&mut s, &wanting(START + 3 * STEP), 20)));
+        // The cap of the switch, under the title's own.
+        let mut s = Stepper {
+            cap: START + STEP,
+            ..settled()
+        };
+        assert_eq!(
+            looks(&mut s, &wanting(START), STEP_UP_LOOKS).last(),
+            Some(&Decision::Up(START + STEP))
+        );
+        assert!(all_hold(&looks(&mut s, &wanting(START + STEP), 20)));
+        // A cap under the start: no step at all.
+        let mut s = Stepper {
+            cap: START - STEP,
+            ..settled()
+        };
+        assert!(all_hold(&looks(&mut s, &wanting(START), 20)));
+    }
+
+    #[test]
+    fn a_pause_or_a_world_with_no_player_holds_and_starts_the_settle_again() {
+        for (paused, world) in [(true, false), (false, false), (true, true)] {
+            let mut s = settled();
+            let l = wanting(START);
+            assert!(all_hold(&looks(&mut s, &l, STEP_UP_LOOKS - 1)));
+            assert_eq!(
+                next_budget(&mut s, &Look { paused, world, ..l }),
+                Decision::Hold
+            );
+            assert_eq!((s.world, s.wanted), (0, 0));
+            // The world settles anew before the next step.
+            assert!(all_hold(&looks(
+                &mut s,
+                &l,
+                SETTLE_LOOKS + STEP_UP_LOOKS - 2
+            )));
+            assert_eq!(next_budget(&mut s, &l), Decision::Up(START + STEP));
+        }
+    }
+
+    #[test]
+    fn the_card_over_its_target_with_nothing_kept_backs_off() {
+        let over = |budget: u64| Look {
+            card: Some(Card {
+                target: 6738 * MIB,
+                reserve: 449 * MIB,
+                used: 6739 * MIB,
+            }),
+            kept: 0,
+            heap_free: 0,
+            ..wanting(budget)
+        };
+        // At the start budget: the steps up stop for BACK_OFF_LOOKS, and nothing is owed (there is
+        // no step to give back).
+        let mut s = settled();
+        assert!(all_hold(&looks(&mut s, &over(START), OVER_LOOKS - 1)));
+        assert_eq!((s.hold, s.owed), (0, false));
+        assert_eq!(next_budget(&mut s, &over(START)), Decision::Hold);
+        assert_eq!((s.hold, s.owed), (BACK_OFF_LOOKS, false));
+        // The card has room again at once: still no step until the hold is over.
+        let l = wanting(START);
+        assert!(all_hold(&looks(
+            &mut s,
+            &l,
+            BACK_OFF_LOOKS + STEP_UP_LOOKS - 2
+        )));
+        assert_eq!(next_budget(&mut s, &l), Decision::Up(START + STEP));
+
+        // Above the start: a step down is owed too, and the world still gets no step down.
+        let mut s = settled();
+        assert!(all_hold(&looks(
+            &mut s,
+            &over(START + 2 * STEP),
+            OVER_LOOKS
+        )));
+        assert_eq!((s.hold, s.owed), (BACK_OFF_LOOKS, true));
+
+        // Over the target with textures still kept is the cache's to settle (`crate::mips` drops
+        // them): no back-off.
+        let mut s = settled();
+        let kept = Look {
+            kept: 300 * MIB,
+            ..over(START + 2 * STEP)
+        };
+        assert!(all_hold(&looks(&mut s, &kept, 4 * OVER_LOOKS)));
+        assert_eq!((s.hold, s.owed, s.over), (0, false, 0));
+        // And a look under the target between starts the count again.
+        let mut s = settled();
+        assert!(all_hold(&looks(&mut s, &over(START), OVER_LOOKS - 1)));
+        assert_eq!(
+            next_budget(
+                &mut s,
+                &Look {
+                    refused: 0,
+                    ..wanting(START)
+                }
+            ),
+            Decision::Hold
+        );
+        assert!(all_hold(&looks(&mut s, &over(START), OVER_LOOKS - 1)));
+        assert_eq!(s.hold, 0);
+    }
+
+    #[test]
+    fn a_step_down_is_made_only_in_a_pause_and_only_when_owed() {
+        let budget = START + 2 * STEP;
+        // Owed while the world runs: never down there, and no step up either, however long.
+        let mut s = Stepper {
+            owed: true,
+            ..settled()
+        };
+        assert!(all_hold(&looks(&mut s, &wanting(budget), 200)));
+        assert!(s.owed);
+        // Before the world (no player, no pause): not down either.
+        assert_eq!(
+            next_budget(
+                &mut s,
+                &Look {
+                    world: false,
+                    ..wanting(budget)
+                }
+            ),
+            Decision::Hold
+        );
+        assert!(s.owed);
+        // In a pause: one step, once.
+        let paused = Look {
+            paused: true,
+            world: false,
+            ..wanting(budget)
+        };
+        assert_eq!(next_budget(&mut s, &paused), Decision::Down(START + STEP));
+        assert!(!s.owed);
+        assert!(all_hold(&looks(
+            &mut s,
+            &Look {
+                budget: START + STEP,
+                ..paused
+            },
+            20
+        )));
+        // A pause with nothing owed changes nothing.
+        let mut s = settled();
+        assert!(all_hold(&looks(&mut s, &paused, 20)));
+    }
+
+    #[test]
+    fn a_step_down_never_goes_below_the_start() {
+        let paused = |budget: u64| Look {
+            paused: true,
+            world: false,
+            ..wanting(budget)
+        };
+        let mut s = Stepper {
+            owed: true,
+            ..settled()
+        };
+        assert_eq!(
+            next_budget(&mut s, &paused(START + STEP / 2)),
+            Decision::Down(START)
+        );
+        // At the start there is nothing to give back; what was owed is forgotten.
+        let mut s = Stepper {
+            owed: true,
+            ..settled()
+        };
+        assert_eq!(next_budget(&mut s, &paused(START)), Decision::Hold);
+        assert!(!s.owed);
+    }
+
+    #[test]
+    fn every_budget_stepped_to_is_a_multiple_of_64_kib_between_the_start_and_the_title_own() {
+        let mut s = settled();
+        let (mut budget, mut steps) = (START, 0);
+        for _ in 0..1000 {
+            if let Decision::Up(to) = next_budget(&mut s, &wanting(budget)) {
+                assert_eq!(to, budget + STEP);
+                assert_eq!(to % PAGE as u64, 0);
+                assert!(to > START && to <= OWN);
+                (budget, steps) = (to, steps + 1);
+            }
+        }
+        // 2396 MB to 3977 MB in steps of 64 MB: 24 whole steps, and the rest is not taken.
+        assert_eq!((steps, budget), (24, START + 24 * STEP));
+    }
+
+    #[test]
+    fn category_budgets_follow_the_pool_in_its_ratio_and_small_ones_stay() {
+        // The session of 2026-12-23: 1029.0 MB to 619.9 MB under 2396 of 3977 MB.
+        assert_eq!(category_budget(1029 * MIB, OWN, START), 9918 << 16);
+        // 32 MiB or less: the title's own, whatever the pool.
+        for small in [0, MIB, 8 * MIB, 16 * MIB, 32 * MIB] {
+            assert_eq!(category_budget(small, OWN, START), small);
+            assert_eq!(category_budget(small, OWN, START + 5 * STEP), small);
+        }
+        // A step up raises a large category, to a multiple of 64 KiB, never past the title's own.
+        let mut last = category_budget(100 * MIB, OWN, START);
+        let mut pool = START;
+        while pool + STEP <= OWN {
+            pool += STEP;
+            let c = category_budget(100 * MIB, OWN, pool);
+            assert!(c > last && c <= 100 * MIB && c.is_multiple_of(PAGE as u64));
+            last = c;
+        }
+        assert_eq!(category_budget(100 * MIB, OWN, OWN), 100 * MIB);
+        assert_eq!(category_budget(100 * MIB, OWN, OWN + STEP), 100 * MIB);
+        // No pool budget of the title's known: the title's category stands.
+        assert_eq!(category_budget(100 * MIB, 0, START), 100 * MIB);
+    }
+
+    #[test]
+    fn the_switches_of_the_adaptive_budget() {
+        // On unless it is 0.
+        assert!(adapt_on(None));
+        assert!(adapt_on(Some("1")));
+        assert!(adapt_on(Some("")));
+        assert!(!adapt_on(Some("0")));
+        assert!(!adapt_on(Some(" 0 ")));
+        // The most: megabytes, never above the title's own; unset or unreadable is the title's own.
+        assert_eq!(step_cap(None, OWN), OWN);
+        assert_eq!(step_cap(Some("lots"), OWN), OWN);
+        assert_eq!(step_cap(Some("-1"), OWN), OWN);
+        assert_eq!(step_cap(Some(" 3000 "), OWN), 3000 * MIB);
+        assert_eq!(step_cap(Some("9999"), OWN), OWN);
+        assert_eq!(step_cap(Some("18446744073709551615"), OWN), OWN);
+        // 0 holds the budget at its start: no step fits under it.
+        assert_eq!(step_cap(Some("0"), OWN), 0);
     }
 }

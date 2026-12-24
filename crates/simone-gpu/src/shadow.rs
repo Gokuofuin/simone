@@ -882,7 +882,7 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+        let n = (simone_core::cpu::usable_processors() / 4).clamp(2, 6);
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("simone-wide-{i}")).spawn(move || {
                 crate::host::frame_thread();
@@ -1654,6 +1654,52 @@ fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64
     out
 }
 
+/// The process's working set and its peak, in bytes, and the page faults
+/// since the process started: the system's count, 32 bits that wrap, of
+/// soft and hard faults together.
+fn working_set() -> (u64, u64, u32) {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (
+        c.WorkingSetSize as u64,
+        c.PeakWorkingSetSize as u64,
+        c.PageFaultCount,
+    )
+}
+
+/// The page faults between two reads of the system's count, which wraps at
+/// 32 bits; `before` is `u64::MAX` at the first read, whose faults are all
+/// those since the process started.
+fn faults_since(now: u32, before: u64) -> u32 {
+    match u32::try_from(before) {
+        Ok(before) => now.wrapping_sub(before),
+        Err(_) => now,
+    }
+}
+
+#[cfg(test)]
+mod working_set_tests {
+    use super::faults_since;
+
+    #[test]
+    fn page_faults_are_a_difference_that_survives_the_wrap() {
+        // The first read: all faults since the start.
+        assert_eq!(faults_since(1234, u64::MAX), 1234);
+        assert_eq!(faults_since(5000, 1234), 3766);
+        assert_eq!(faults_since(5000, 5000), 0);
+        // The system's count wrapped between the two reads.
+        assert_eq!(faults_since(10, u64::from(u32::MAX) - 5), 16);
+    }
+}
+
 /// Every build's memory line, once a minute and at the first report: the
 /// process's memory beside what of the layer's grows with the time played
 /// and what keeps it (a run whose memory grows for hours says here which of
@@ -1687,6 +1733,26 @@ pub(crate) fn memory_line() {
         started.saturating_sub(finished),
         waiting,
     );
+    {
+        // The working set beside the private resident figure: with a
+        // minimum working set held (`simone_hle` resident), a working set
+        // that falls while many pages fault says that the system trims it.
+        static FAULTS: AtomicU64 = AtomicU64::new(u64::MAX);
+        static AT: AtomicU64 = AtomicU64::new(0);
+        let (set, peak, faults) = working_set();
+        let before = FAULTS.swap(u64::from(faults), Ordering::Relaxed);
+        let ms = now.saturating_sub(AT.swap(now, Ordering::Relaxed));
+        let delta = faults_since(faults, before);
+        tracing::info!(
+            "  working set {} MB (peak {} MB); page faults {} in the last {} s ({:.0} a second; \
+             soft and hard together, by the system's count)",
+            set >> 20,
+            peak >> 20,
+            delta,
+            ms / 1000,
+            crate::minute::a_second(u64::from(delta), ms),
+        );
+    }
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
          held beside their table, {} of them {} MB shown by a view slot, {} let go so far {} MB",

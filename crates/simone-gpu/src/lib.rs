@@ -113,6 +113,7 @@ mod shader_manifest;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
+mod minute;
 mod shadow;
 mod safecopy;
 mod staging;

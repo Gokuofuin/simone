@@ -2689,3 +2689,117 @@ pub fn speech(blake3_hex: &str, base: usize) {
         }
     }
 }
+
+/// The start-up of the title's level-of-detail system as it was, and the
+/// address of that system's distance scale (`simone_game::hooks::Detail`).
+static LOD_START_UP: AtomicUsize = AtomicUsize::new(0);
+static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the start-up of the title's level-of-detail system: the
+/// function, which writes 1 over the distance scale, then the scale of
+/// the layer's settings again, if they give one (`simone_hle::detail`).
+/// The function takes no arguments: the four are passed on as they came.
+extern "system" fn lod_started(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: the function as it was, with the caller's registers.
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(LOD_START_UP.load(Ordering::Acquire)) };
+    let result = original(a, b, c, d);
+    if let Some(scale) = simone_hle::detail::held_lod_scale() {
+        let at = LOD_SCALE_AT.load(Ordering::Acquire) as *mut f32;
+        // SAFETY: the title's distance scale, an f32 of its image, which
+        // the start-up wrote on this thread a moment ago.
+        let was = unsafe {
+            let was = at.read();
+            at.write(scale);
+            was
+        };
+        println!(
+            "detail         the level-of-detail start-up made the distance scale {was}: \
+             the layer made it {scale} again (lod_scale)"
+        );
+    }
+    result
+}
+
+/// The title's four density getters as they were (people who walk, people
+/// at fixed places, vehicles that drive, parked vehicles), and the bits of
+/// the scale on each.
+static DENSITY: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+static DENSITY_SCALE: [std::sync::atomic::AtomicU32; 4] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 4];
+
+/// In place of a density getter of the title (no arguments, an f32
+/// returned): its own result with the layer's scale on it.
+extern "system" fn density_scaled<const N: usize>() -> f32 {
+    // SAFETY: the getter as it was.
+    let original: extern "system" fn() -> f32 =
+        unsafe { std::mem::transmute(DENSITY[N].load(Ordering::Acquire)) };
+    let scale = f32::from_bits(DENSITY_SCALE[N].load(Ordering::Relaxed));
+    simone_hle::detail::scaled(original(), scale)
+}
+
+/// Places the hooks of the world detail controls in the image at `base`,
+/// if it is a build we have them for (`simone_hle::detail`). The detour of
+/// the level-of-detail start-up always goes in: it changes a value only
+/// when the layer's settings give a distance scale (`lod_scale`). The
+/// density getters are detoured only for a switch that asks for less
+/// (`SIMONE_PED_DENSITY`, `SIMONE_VEHICLE_DENSITY`). Call before the title
+/// runs, after the settings are loaded.
+pub fn detail(blake3_hex: &str, base: usize) {
+    use simone_hle::detail::{PED_DENSITY, VEHICLE_DENSITY, ped_density, vehicle_density};
+    let density =
+        [(ped_density(), PED_DENSITY, "people"), (vehicle_density(), VEHICLE_DENSITY, "vehicles")];
+    let Some(d) = simone_game::hooks::hooks(blake3_hex).and_then(|h| h.detail.as_ref()) else {
+        tracing::warn!(
+            "hook: none for this build (world detail): a distance scale of the settings is lost at \
+             the start of a session"
+        );
+        for (_, var, _) in density.iter().filter(|(scale, ..)| scale.is_some()) {
+            tracing::warn!("detail: {var} does nothing in this build of the title");
+        }
+        return;
+    };
+    LOD_SCALE_AT.store(base + d.lod_scale, Ordering::Release);
+    let f = &d.lod_start_up;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code
+    // runs yet; the hook passes the registers on.
+    let (at, hook) = (base + f.rva, lod_started as *const () as usize);
+    match unsafe { simone_loader::detour(at, f.entry, f.rip_relative, hook, &LOD_START_UP) } {
+        Ok(()) => {
+            tracing::debug!("hook: the level-of-detail start-up at title+{:#x} (lod_scale)", f.rva)
+        }
+        Err(e) => tracing::warn!(
+            "hook: the level-of-detail start-up at title+{:#x} not placed: {e}; a distance scale \
+             of the settings is lost at the start of a session",
+            f.rva
+        ),
+    }
+    let getters: [(simone_game::hooks::Function, usize); 4] = [
+        (d.ped_density[0], density_scaled::<0> as *const () as usize),
+        (d.ped_density[1], density_scaled::<1> as *const () as usize),
+        (d.vehicle_density[0], density_scaled::<2> as *const () as usize),
+        (d.vehicle_density[1], density_scaled::<3> as *const () as usize),
+    ];
+    for (pair, (scale, var, what)) in density.iter().enumerate() {
+        let Some(scale) = scale else { continue };
+        let mut placed = 0;
+        for n in [2 * pair, 2 * pair + 1] {
+            let (f, hook) = getters[n];
+            DENSITY_SCALE[n].store(scale.to_bits(), Ordering::Relaxed);
+            // SAFETY: as above; the hook has the getter's signature, and the one instruction
+            // that the detour moves reads its operand through the corrected displacement.
+            let at = base + f.rva;
+            match unsafe { simone_loader::detour(at, f.entry, f.rip_relative, hook, &DENSITY[n]) } {
+                Ok(()) => placed += 1,
+                Err(e) => tracing::warn!(
+                    "detail: the density getter at title+{:#x} not placed: {e} ({var})",
+                    f.rva
+                ),
+            }
+        }
+        println!(
+            "detail         the title's density of {what} x {scale} ({var}): {placed} of 2 getters \
+             hooked"
+        );
+    }
+}

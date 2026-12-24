@@ -50,6 +50,57 @@ fn even_pacing() -> bool {
     })
 }
 
+/// The frames a second `SIMONE_FRAME_CAP` may name: from 15 to 60.
+const CAP_RANGE: std::ops::RangeInclusive<u32> = 15..=60;
+
+/// What `SIMONE_FRAME_CAP` asks for: the frames a second the title is held
+/// to (a whole number from 15 to 60), or `None` if it is unset, empty or
+/// not such a number (`Err`: the text, for a warning).
+fn parse_cap(value: Option<&str>) -> Result<Option<u32>, String> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(text) => match text.parse::<u32>() {
+            Ok(fps) if CAP_RANGE.contains(&fps) => Ok(Some(fps)),
+            _ => Err(text.to_owned()),
+        },
+    }
+}
+
+/// The cap in frames a second, read once ([`parse_cap`]).
+fn cap() -> Option<u32> {
+    static CAP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let value = std::env::var("SIMONE_FRAME_CAP").ok();
+        match parse_cap(value.as_deref()) {
+            Ok(Some(fps)) => {
+                tracing::info!(
+                    fps,
+                    "frame pacing: capped at {fps} frames a second (SIMONE_FRAME_CAP): the wait for a frame event sleeps \
+                     until the next tick, so the CPU and the card idle between frames. A title that asks for a longer \
+                     interval keeps it"
+                );
+                Some(fps)
+            }
+            Ok(None) => None,
+            Err(text) => {
+                tracing::warn!(
+                    value = text,
+                    "SIMONE_FRAME_CAP: not a whole number from {} to {}; no cap is set",
+                    CAP_RANGE.start(),
+                    CAP_RANGE.end()
+                );
+                None
+            }
+        }
+    })
+}
+
+/// The interval the clock ticks at: the title's, or the cap's if that is
+/// longer (a cap never makes the title faster than it asked to be).
+fn capped(title: Duration, cap: Option<u32>) -> Duration {
+    cap.map_or(title, |fps| title.max(Duration::from_micros(1_000_000 / u64::from(fps))))
+}
+
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -64,11 +115,12 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let asked = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
+    let interval = capped(asked, cap());
+    tracing::info!(?asked, ?interval, "frame interval: asked by the title (and the interval used, with SIMONE_FRAME_CAP)");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -85,7 +137,7 @@ pub(crate) extern "system" fn set_interval(
 
 /// The clock's interval now (a sixtieth before the title set one).
 fn clock_interval() -> Duration {
-    clock().as_ref().map_or(SIXTIETH, |c| c.interval)
+    clock().as_ref().map_or_else(|| capped(SIXTIETH, cap()), |c| c.interval)
 }
 
 /// Device method: events are scheduled at every tick.
@@ -119,7 +171,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: capped(SIXTIETH, cap()),
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();
@@ -240,4 +292,35 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cap_is_a_whole_number_from_15_to_60() {
+        assert_eq!(parse_cap(None), Ok(None));
+        assert_eq!(parse_cap(Some("")), Ok(None));
+        assert_eq!(parse_cap(Some("  ")), Ok(None));
+        assert_eq!(parse_cap(Some("15")), Ok(Some(15)));
+        assert_eq!(parse_cap(Some(" 24 ")), Ok(Some(24)));
+        assert_eq!(parse_cap(Some("60")), Ok(Some(60)));
+        for bad in ["14", "61", "0", "-30", "24.5", "fast", "30fps"] {
+            assert_eq!(parse_cap(Some(bad)), Err(bad.to_owned()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_cap_lengthens_the_interval_and_never_shortens_it() {
+        let ms = |us: u64| Duration::from_micros(us);
+        // No cap: the title's interval.
+        assert_eq!(capped(ms(16_667), None), ms(16_667));
+        // A cap below what the title asked for: the cap's interval.
+        assert_eq!(capped(ms(16_667), Some(24)), ms(41_666));
+        assert_eq!(capped(ms(33_333), Some(20)), ms(50_000));
+        // A cap above what the title asked for: the title's interval.
+        assert_eq!(capped(ms(33_333), Some(60)), ms(33_333));
+        assert_eq!(capped(ms(33_333), Some(30)), ms(33_333));
+    }
 }

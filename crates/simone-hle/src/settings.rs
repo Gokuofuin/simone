@@ -205,6 +205,29 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// The number that the text of an environment variable gives a field of
+/// the title's settings block, by the field's kind. A whole number from 1
+/// to 1000 for an unsigned field (the frame-rate cap). For a float field,
+/// a number from the lowest to the highest value that the option offers:
+/// a scale needs no listed step. For a signed field, one of the option's
+/// values, by its text or its number. For a byte, 0 or 1, off or on.
+fn field_value(s: &Setting, kind: Kind, text: &str) -> Option<f64> {
+    let text = text.trim();
+    match kind {
+        Kind::U32 => text.parse::<u32>().ok().filter(|r| (1..=1000).contains(r)).map(f64::from),
+        Kind::F32 => {
+            let (low, high) = s.choices.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |r, c| {
+                (r.0.min(c.value), r.1.max(c.value))
+            });
+            text.parse::<f64>().ok().filter(|v| (low..=high).contains(v))
+        }
+        Kind::I32 | Kind::Bool => match parse(s, text) {
+            Some(Some(i)) => Some(s.choices[i].value),
+            _ => None,
+        },
+    }
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -215,12 +238,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<f64>()
             .ok()
             .filter(|v| (0.33..=1.0).contains(v)),
-        Target::Field { .. } => text
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|r| (1..=1000).contains(r))
-            .map(f64::from),
+        Target::Field { kind, .. } => field_value(s, kind, &text),
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
         // (`simone_gpu::dlss::wanted`).
@@ -783,6 +801,12 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    // The start-up of the title's level-of-detail system writes 1 over
+    // the distance scale that this apply gives it: `crate::detail` keeps
+    // the layer's value for the hook that writes it again.
+    if let Some(o) = s.opts.iter().find(|o| o.def.key == "lod_scale") {
+        crate::detail::hold_lod_scale(o.written().map(|v| v as f32));
+    }
     if first {
         println!(
             "settings       the title's first settings apply: {}",
@@ -929,6 +953,51 @@ mod tests {
         assert_eq!(effective_block_value("taa", None, true, true), None);
         // Other settings are unaffected.
         assert_eq!(effective_block_value("sharpen", None, true, false), None);
+    }
+
+    #[test]
+    fn a_float_field_takes_each_number_inside_the_values_of_its_option() {
+        let s = SETTINGS.iter().find(|s| s.key == "lod_scale").expect("the distance scale option");
+        assert_eq!(s.env, Some("SIMONE_LOD_SCALE"));
+        assert_eq!(field_value(s, Kind::F32, "0.5"), Some(0.5));
+        // A scale needs no listed step.
+        assert_eq!(field_value(s, Kind::F32, " 0.6 "), Some(0.6));
+        assert_eq!(field_value(s, Kind::F32, "0.25"), Some(0.25));
+        assert_eq!(field_value(s, Kind::F32, "4"), Some(4.0));
+        assert_eq!(field_value(s, Kind::F32, "0.2"), None);
+        assert_eq!(field_value(s, Kind::F32, "4.5"), None);
+        assert_eq!(field_value(s, Kind::F32, "0"), None);
+        assert_eq!(field_value(s, Kind::F32, "-1"), None);
+        assert_eq!(field_value(s, Kind::F32, "low"), None);
+        assert_eq!(field_value(s, Kind::F32, "NaN"), None);
+        assert_eq!(field_value(s, Kind::F32, ""), None);
+    }
+
+    #[test]
+    fn the_frame_rate_variable_takes_whole_numbers_from_1_to_1000() {
+        let s = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("the frame-rate option");
+        assert_eq!(field_value(s, Kind::U32, "60"), Some(60.0));
+        // Also a rate that the option's menu does not list.
+        assert_eq!(field_value(s, Kind::U32, " 144 "), Some(144.0));
+        assert_eq!(field_value(s, Kind::U32, "1000"), Some(1000.0));
+        assert_eq!(field_value(s, Kind::U32, "0"), None);
+        assert_eq!(field_value(s, Kind::U32, "1001"), None);
+        assert_eq!(field_value(s, Kind::U32, "59.5"), None);
+        assert_eq!(field_value(s, Kind::U32, "fast"), None);
+    }
+
+    #[test]
+    fn a_level_field_and_a_switch_field_take_the_values_of_their_options() {
+        let level = SETTINGS.iter().find(|s| s.key == "particle_quality").expect("a level option");
+        assert_eq!(field_value(level, Kind::I32, "low"), Some(0.0));
+        assert_eq!(field_value(level, Kind::I32, "Ultra"), Some(3.0));
+        assert_eq!(field_value(level, Kind::I32, "1"), Some(1.0));
+        assert_eq!(field_value(level, Kind::I32, "4"), None);
+        assert_eq!(field_value(level, Kind::I32, "default"), None);
+        let switch = SETTINGS.iter().find(|s| s.key == "motion_blur").expect("a switch option");
+        assert_eq!(field_value(switch, Kind::Bool, "off"), Some(0.0));
+        assert_eq!(field_value(switch, Kind::Bool, "1"), Some(1.0));
+        assert_eq!(field_value(switch, Kind::Bool, "2"), None);
     }
 
     #[test]

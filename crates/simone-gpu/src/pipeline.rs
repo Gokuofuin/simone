@@ -995,6 +995,12 @@ pub fn wait_until_all_made() {
     make::wait_until_all_made();
 }
 
+/// The host device runs on this adapter and driver (`blobs::set_host_adapter`): the
+/// pipeline entries on disk are kept per adapter and driver.
+pub(crate) fn set_host_adapter(vendor: u32, device: u32, umd: Option<i64>) {
+    blobs::set_host_adapter(vendor, device, umd);
+}
+
 /// Before the host device is made (`blobs::prepare_host`).
 pub(crate) fn prepare_host() {
     blobs::prepare_host();

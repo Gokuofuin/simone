@@ -1298,6 +1298,7 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    pub detail: Option<Detail>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2021,7 +2022,67 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    detail: Some(Detail {
+        // sub rsp, 28h; vbroadcastss xmm0, [1.0], RIP-relative.
+        lod_start_up: Function {
+            rva: 0x1DF_5040,
+            entry: &[0x48, 0x83, 0xEC, 0x28, 0xC4, 0xE2, 0x79, 0x18, 0x05, 0x8B, 0x1E, 0x1D, 0x04],
+            rip_relative: &[9],
+        },
+        lod_scale: 0xA15_E200,
+        // Each: vmovss xmm0, [its first factor], RIP-relative.
+        ped_density: [
+            Function {
+                rva: 0x4ED_4F00,
+                entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01],
+                rip_relative: &[4],
+            },
+            Function {
+                rva: 0xE_9F40,
+                entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06],
+                rip_relative: &[4],
+            },
+        ],
+        vehicle_density: [
+            Function {
+                rva: 0x513_F300,
+                entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05],
+                rip_relative: &[4],
+            },
+            Function {
+                rva: 0x4F5_66A0,
+                entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
+                rip_relative: &[4],
+            },
+        ],
+    }),
 }];
+
+/// The title's world detail and density values that the layer scales
+/// (`simone_hle::detail`, `apps/simone` `hooks.rs` `detail`).
+#[derive(Debug, Clone, Copy)]
+pub struct Detail {
+    /// The start-up of the title's level-of-detail system (no arguments,
+    /// one caller, in the start of a game session): it writes 1.0 over
+    /// the distance scale at `lod_scale` and the three floats after it.
+    /// The settings apply writes the scale from the settings block
+    /// (`lod_scale`, +0x524), so a value of the block other than 1 is
+    /// lost when the start-up runs after an apply. The console presets
+    /// all hold 1, so the title does not see the loss.
+    pub lod_start_up: Function,
+    /// Offset in the image of the distance scale of the level-of-detail
+    /// system, an f32: the settings apply and the start-up write it, and
+    /// the system's update reads it each frame (through a getter that
+    /// raises it to 1 at least in some states of the game).
+    pub lod_scale: usize,
+    /// The two getters (no arguments, an f32 in xmm0) of the density of
+    /// the people that the title puts into the world by itself: the
+    /// people who walk, and the people at fixed places. Each is a product
+    /// of the title's own factors. No other code reads the first factors.
+    pub ped_density: [Function; 2],
+    /// The same for the vehicles: those that drive, and the parked ones.
+    pub vehicle_density: [Function; 2],
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`simone_hle::firstperson`). Seen working in this build on foot and in a
@@ -2072,5 +2133,41 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    /// Each density getter starts with `vmovss xmm0, [rip + disp32]`, the
+    /// load of its first factor, and the detour moves that instruction: the
+    /// table must name the displacement, and the four getters must read
+    /// four different factors (a pair for the people, a pair for the
+    /// vehicles).
+    #[test]
+    fn each_density_getter_starts_with_the_load_of_its_own_first_factor() {
+        for h in HOOKS {
+            let Some(d) = h.detail else { continue };
+            let mut factors = Vec::new();
+            for f in d.ped_density.iter().chain(&d.vehicle_density) {
+                assert_eq!(f.entry.len(), 8, "one instruction of 8 bytes");
+                assert_eq!(f.entry[..4], [0xC5, 0xFA, 0x10, 0x05], "vmovss xmm0, [rip + disp32]");
+                assert_eq!(f.rip_relative, [4], "the displacement is corrected in the trampoline");
+                let disp = i32::from_le_bytes(f.entry[4..].try_into().unwrap()) as i64;
+                factors.push(f.rva as i64 + 8 + disp);
+            }
+            let mut different = factors.clone();
+            different.sort_unstable();
+            different.dedup();
+            assert_eq!(different.len(), 4, "{factors:x?}");
+            let s = d.lod_start_up;
+            assert!(s.entry.len() >= 5, "room for the jump");
+            assert_eq!(s.rip_relative, [9], "the displacement of the vbroadcastss");
+            assert_eq!(s.entry.len(), 13, "the displacement ends the moved bytes");
+        }
+        let d = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.detail)
+            .expect("the build's entry");
+        let first = |f: Function| {
+            f.rva + 8 + u32::from_le_bytes(f.entry[4..].try_into().unwrap()) as usize
+        };
+        assert_eq!(d.ped_density.map(first), [0x6DD_5880, 0x6DD_5884]);
+        assert_eq!(d.vehicle_density.map(first), [0xA4A_7D14, 0xA4A_7D20]);
     }
 }

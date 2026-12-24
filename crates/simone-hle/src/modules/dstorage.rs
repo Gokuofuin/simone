@@ -8,7 +8,10 @@
 //! console's hardware runs them: in parallel, started in queue order,
 //! queues served by weighted round robin over their priorities (about 10x
 //! per level, counted in bytes), with at most the staging buffer's worth of
-//! compressed source in flight. Each request reads its source (a file or
+//! compressed source in flight. Among the queues of one priority, the one
+//! nearest its next status entry goes first, and helpers join the workers
+//! while requests are late ([`catchup`]). While the title runs its world
+//! the workers run only a few requests at a time ([`world`]). Each request reads its source (a file or
 //! memory), inflates zlib data and/or unpacks BCPack data, and writes the
 //! destination, an address (a request whose destination is physical pages
 //! fails, [`execute`]). Completion is what stays
@@ -19,7 +22,8 @@
 //! A BCPack request from a file is served from the decoded-result store
 //! when it holds the same request's bytes, and its decoded bytes are kept
 //! there when not ([`store`]); every other request is decoded.
-//! Diagnostics builds count the requests and their time ([`stats`]).
+//! Diagnostics builds count the requests and their time ([`stats`]); every
+//! build says their sums in one line a minute ([`minute`]).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -28,15 +32,19 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use simone_formats::bcpack::{self, Tables};
 use simone_gpu::mips::Destination;
 
+mod catchup;
 mod destinations;
+mod inflate;
+mod minute;
 mod stats;
 mod store;
+mod world;
 
 use stats::{Phase, Served, Stamp};
 
@@ -313,9 +321,18 @@ type Array = *mut Instance<StatusArray>;
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
     let entries = &unsafe { &*this }.state.entries;
-    entries
+    let result = entries
         .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire));
+    // The title waits: where a request is late and every worker may be
+    // busy, a helper is called here.
+    if result == E_PENDING
+        && catchup::call_for_help()
+        && let Some(scheduler) = scheduler()
+    {
+        scheduler.help.notify_one();
+    }
+    result
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -354,6 +371,11 @@ struct Scheduler {
     work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
+    /// Requests pile up or are late: the helpers take some
+    /// ([`catchup::needs_help`]).
+    help: Condvar,
+    /// The workers that started (not the helpers).
+    workers: AtomicUsize,
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -379,6 +401,38 @@ struct Lanes {
     clock: [u64; 3],
     now: u64,
     lane_now: [u64; 3],
+    /// Submitted reads no worker has taken, over every lane.
+    waiting: usize,
+    /// The least bytes to a status entry go first
+    /// (`SIMONE_DSTORAGE_ORDER=urgent`, [`catchup`]), and the reads started
+    /// in each class: each class's every [`catchup::OLDEST_EVERY`]th takes
+    /// its oldest read.
+    urgent: bool,
+    turns: [u64; 3],
+    /// Requests running now, by the workers and by the helpers (for the
+    /// world limit, [`world`]).
+    busy: [usize; 2],
+}
+
+impl Lanes {
+    fn new(staging: u64, urgent: bool) -> Lanes {
+        Lanes {
+            lanes: HashMap::new(),
+            destinations: Default::default(),
+            next_id: 0,
+            next_seq: 0,
+            staged: 0,
+            staging,
+            starved: false,
+            clock: [0; 3],
+            now: 0,
+            lane_now: [0; 3],
+            waiting: 0,
+            urgent,
+            turns: [0; 3],
+            busy: [0; 2],
+        }
+    }
 }
 
 /// A queue's requests in the scheduler.
@@ -394,6 +448,10 @@ struct Lane {
     /// entries not written, reads running, and failures not yet reported.
     reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
+    /// Bytes of the reads not started before each status entry that has
+    /// any, by its sequence number; and of those after the last one.
+    batches: VecDeque<(u64, u64)>,
+    loose: u64,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
     running: BTreeMap<u64, Option<(usize, usize)>>,
@@ -420,6 +478,85 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+/// The most workers by the installed memory (in GiB, rounded down: a 32 GB
+/// PC says 31): the workers share it with the pipeline compiles and each
+/// holds its request's buffers. 8 where the host does not tell.
+fn memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 32 => 12,
+        Some(gb) if gb <= 64 => 16,
+        Some(_) => 24,
+        None => 8,
+    }
+}
+
+/// The most usable processors of a small processor: a six-core with two
+/// hardware threads a core.
+const SMALL_PROCESSORS: usize = 12;
+
+/// The workers of a small processor at most. A worker for each processor
+/// took turns with the title's threads there for little more read speed.
+const SMALL_WORKERS: usize = 4;
+
+/// A small processor with [`ROOMY_RAM_GIB`] or more keeps this many (or
+/// [`memory_cap`]'s, where less): the small cap is there to leave the
+/// title's threads the processor, not to hold back reads on a PC with the
+/// memory for more of them at a time.
+const ROOMY_SMALL_WORKERS: usize = 6;
+
+/// A 24 GB PC, which the host reports as 23 (rounded down).
+const ROOMY_RAM_GIB: u64 = 23;
+
+/// The workers started when `SIMONE_DSTORAGE_WORKERS` does not say, for
+/// `parallelism` processors the process may run on: one for each, up to
+/// [`memory_cap`], and to [`SMALL_WORKERS`] on a small processor, but there
+/// never under [`ROOMY_SMALL_WORKERS`] (or [`memory_cap`]'s, where less)
+/// with [`ROOMY_RAM_GIB`] or more.
+fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
+    let cap = memory_cap(ram_gib);
+    let workers = parallelism.max(1).min(cap);
+    if parallelism > SMALL_PROCESSORS {
+        return workers;
+    }
+    let small = if ram_gib.is_some_and(|gb| gb >= ROOMY_RAM_GIB) {
+        SMALL_WORKERS.max(cap.min(ROOMY_SMALL_WORKERS))
+    } else {
+        SMALL_WORKERS
+    };
+    workers.min(small)
+}
+
+/// What `SIMONE_DSTORAGE_WORKERS` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkersAsked {
+    /// Unset, empty or not understood: [`dstorage_workers_for`].
+    Default,
+    /// `all`: one for each usable processor, the count before the default
+    /// followed the processor and the memory.
+    All,
+    /// A count, 1 to 64.
+    Count(usize),
+}
+
+fn workers_asked(value: Option<&str>) -> WorkersAsked {
+    match value.map(str::trim) {
+        None | Some("") => WorkersAsked::Default,
+        Some(v) if v.eq_ignore_ascii_case("all") => WorkersAsked::All,
+        Some(v) => v.parse::<usize>().map_or(WorkersAsked::Default, |n| WorkersAsked::Count(n.clamp(1, 64))),
+    }
+}
+
+/// The workers to start: as asked, else by the processors and the memory.
+fn workers_to_start(asked: WorkersAsked, ram_gib: Option<u64>, parallelism: usize) -> usize {
+    match asked {
+        WorkersAsked::Count(n) => n,
+        WorkersAsked::All => parallelism.clamp(1, 64),
+        WorkersAsked::Default => dstorage_workers_for(ram_gib, parallelism),
+    }
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -428,40 +565,46 @@ fn scheduler() -> Option<&'static Scheduler> {
     let scheduler = SCHEDULER
         .get_or_init(|| {
             Some(Scheduler {
-                lanes: Mutex::new(Lanes {
-                    lanes: HashMap::new(),
-                    destinations: Default::default(),
-                    next_id: 0,
-                    next_seq: 0,
-                    staged: 0,
-                    staging: staging_override().unwrap_or(STAGING),
-                    starved: false,
-                    clock: [0; 3],
-                    now: 0,
-                    lane_now: [0; 3],
-                }),
+                lanes: Mutex::new(Lanes::new(staging_override().unwrap_or(STAGING), catchup::policy().urgent)),
                 work: Condvar::new(),
                 finished: Condvar::new(),
+                help: Condvar::new(),
+                workers: AtomicUsize::new(0),
             })
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let workers = std::env::var("SIMONE_DSTORAGE_WORKERS")
-            .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers);
+        let processors = simone_core::cpu::usable_processors();
+        let ram_gib = super::resident::physical_memory().map(|bytes| bytes >> 30);
+        let value = std::env::var("SIMONE_DSTORAGE_WORKERS").or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS")).ok();
+        let asked = workers_asked(value.as_deref());
+        let workers = workers_to_start(asked, ram_gib, processors);
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(|| work(scheduler, false))
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        scheduler.workers.store(started, Ordering::Release);
+        world::start(processors, started);
+        let helpers = (0..catchup::policy().helpers)
+            .filter(|i| {
+                std::thread::Builder::new()
+                    .name(format!("dstorage helper {i}"))
+                    .spawn(|| work(scheduler, true))
+                    .is_ok()
+            })
+            .count();
+        tracing::info!(
+            workers = started,
+            helpers,
+            processors,
+            ram_gib,
+            asked = ?asked,
+            "dstorage: workers (SIMONE_DSTORAGE_WORKERS: a count, or `all` for one for each usable processor)"
+        );
         #[cfg(feature = "diagnostics")]
         simone_gpu::on_report(stats::report);
     });
@@ -471,6 +614,33 @@ fn scheduler() -> Option<&'static Scheduler> {
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wakes the helpers where they are needed: one, or all (`every`).
+    fn call_help(&self, lanes: &Lanes, every: bool) {
+        if catchup::policy().helpers == 0 || !self.needs_help(lanes) {
+            return;
+        }
+        if every { self.help.notify_all() } else { self.help.notify_one() }
+    }
+
+    fn needs_help(&self, lanes: &Lanes) -> bool {
+        let age = lanes.oldest_waiting().map(|s| s.elapsed());
+        catchup::needs_help(lanes.waiting, age, self.workers.load(Ordering::Relaxed), world::limited())
+    }
+
+    /// Whether a worker that would take a request waits for the world limit.
+    fn held(&self, lanes: &Lanes) -> bool {
+        lanes.waiting > 0 && world::held(lanes.busy[0])
+    }
+
+    /// Under a world limit, wakes one more worker while requests wait and
+    /// the limit lets one start: a worker the limit held sleeps until the
+    /// next Submit otherwise, also when a pause has lifted the limit.
+    fn call_worker(&self, lanes: &Lanes) {
+        if world::jobs() != 0 && lanes.waiting > 0 && !world::held(lanes.busy[0]) {
+            self.work.notify_one();
+        }
     }
 }
 
@@ -493,16 +663,32 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+/// A worker: runs the next read of the most deserving queue. A `helper`
+/// ([`catchup`]) only while the others need it.
+fn work(scheduler: &'static Scheduler, helper: bool) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+        let job = if helper {
+            if scheduler.needs_help(&lanes) { lanes.start() } else { None }
+        } else if scheduler.held(&lanes) {
+            minute::held_by_limit();
+            None
+        } else {
+            lanes.start()
+        };
+        let Some(mut job) = job else {
+            let signal = if helper { &scheduler.help } else { &scheduler.work };
+            lanes = signal.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        lanes.busy[usize::from(helper)] += 1;
+        scheduler.call_help(&lanes, false);
+        scheduler.call_worker(&lanes);
+        let running = lanes.busy[0] + lanes.busy[1];
         drop(lanes);
         stats::started(job.queued);
+        minute::started(job.queued.elapsed(), helper, running);
+        let began = std::time::Instant::now();
         let result = execute(&job.request, job.into.as_ref());
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
@@ -513,8 +699,13 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(into) = job.into.take() {
             simone_gpu::mips::landed(into, result.is_ok());
         }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        let served = *result.as_ref().unwrap_or(&Served::Failed);
+        stats::finished(&job.request, served);
+        let memory_source = job.request.options & MEMORY_SOURCE != 0;
+        minute::finished(served, job.request.destination_size, memory_source, began.elapsed());
+        minute::tick();
         lanes = scheduler.lock();
+        lanes.busy[usize::from(helper)] -= 1;
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
@@ -524,31 +715,59 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
-    /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// When the oldest read no worker has taken was submitted: the first of
+    /// some lane, as a lane's are in the order of their Submits.
+    fn oldest_waiting(&self) -> Option<Stamp> {
+        self.lanes.values().filter_map(|l| l.reads.front()).map(|r| r.2).min_by_key(|s| s.at())
+    }
+
+    /// The reads waiting have changed: said to the call for help at the
+    /// title's polls ([`catchup::call_for_help`]).
+    fn waiting_changed(&self) {
+        if catchup::policy().helpers != 0 {
+            catchup::waits(self.oldest_waiting().map(Stamp::at));
+        }
+    }
+
+    /// Starts the next read of the class with the least virtual time, if
+    /// the staging buffer has room for it (or nothing else holds any): from
+    /// its lane that has started the fewest bytes, or in the urgent order
+    /// ([`catchup`]) from its lane nearest its next status entry, and each
+    /// [`catchup::OLDEST_EVERY`]th start of the class its oldest read.
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
+        let urgent = self.urgent;
+        let oldest = self.turns[class] % catchup::OLDEST_EVERY == catchup::OLDEST_EVERY - 1;
+        let order = |l: &Lane| match (urgent, oldest) {
+            (false, _) => l.clock,
+            (true, false) => l.bytes_to_status(),
+            (true, true) => 0,
+        };
         let (_, _, id) = busy()
             .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
+            .filter_map(|(&id, l)| Some((order(l), l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
         let staging = staging_bytes(&lane.reads.front()?.1);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             stats::refused();
+            minute::refused();
             return None;
         }
         let (seq, request, queued, into) = lane.reads.pop_front()?;
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
-        let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        let size = cost_bytes(&request);
+        lane.batch_started(size);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
+        self.waiting -= 1;
+        self.turns[class] += 1;
+        self.waiting_changed();
         Some(Job {
             lane: id,
             seq,
@@ -596,15 +815,24 @@ impl Lanes {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into) => {
+                    lane.loose += cost_bytes(&request);
+                    self.waiting += 1;
+                    lane.reads.push_back((seq, request, now, into));
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
+                    if lane.loose > 0 {
+                        lane.batches.push_back((seq, std::mem::take(&mut lane.loose)));
+                    }
                     lane.statuses.push_back((seq, status));
                 }
             }
         }
         lane.flush();
-        stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        stats::depth(self.waiting);
+        minute::waiting(self.waiting);
+        self.waiting_changed();
     }
 }
 
@@ -617,9 +845,30 @@ impl Lane {
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
+            batches: VecDeque::new(),
+            loose: 0,
             running: BTreeMap::new(),
             failures: BTreeMap::new(),
             closed: false,
+        }
+    }
+
+    /// Bytes of reads still to start before the lane's next status entry
+    /// that waits for any (of all of them, where none does).
+    fn bytes_to_status(&self) -> u64 {
+        self.batches.front().map_or(self.loose, |b| b.1)
+    }
+
+    /// The first read of `size` ([`cost_bytes`]) started: it leaves its batch.
+    fn batch_started(&mut self, size: u64) {
+        match self.batches.front_mut() {
+            Some((_, left)) => {
+                *left = left.saturating_sub(size);
+                if *left == 0 {
+                    self.batches.pop_front();
+                }
+            }
+            None => self.loose = self.loose.saturating_sub(size),
         }
     }
 
@@ -646,8 +895,14 @@ impl Lane {
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
             stats::status_written(status.submitted);
+            minute::status_written(status.submitted.elapsed());
         }
     }
+}
+
+/// What a request counts for between the lanes, in bytes.
+fn cost_bytes(request: &Request) -> u64 {
+    u64::from(request.destination_size.max(request.source_size)).max(1)
 }
 
 /// Staging bytes a request holds while it runs: what it buffers between
@@ -669,16 +924,20 @@ fn close_lane(id: u64) {
         return;
     };
     let mut lanes = scheduler.lock();
-    let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
+    let Lanes { lanes: queues, destinations, waiting, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
         return;
     };
     lane.closed = true;
+    *waiting -= lane.reads.len();
     for command in lane.unsubmitted.drain(..) {
         if let Command::Read(r, _) = command { destinations.remove(r.address_destination()); }
     }
     for (_, r, _, _) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
+    lane.batches.clear();
+    lane.loose = 0;
     lane.statuses.clear(); // releases their arrays
+    lanes.waiting_changed();
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -880,6 +1139,7 @@ extern "system" fn submit(this: QueueRef) {
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
     lanes.submit(id);
+    scheduler.call_help(&lanes, true);
     scheduler.work.notify_all();
 }
 
@@ -967,6 +1227,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
+    if wanted.is_some() {
+        minute::store_asked(stored.is_some());
+    }
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
@@ -992,6 +1255,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             let n = unpack(request, bc, tables, &source, out)?;
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+                if kept.is_some() {
+                    minute::store_put(n);
+                }
             }
             Ok(n)
         })
@@ -1038,9 +1304,12 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
 /// `tables`, else zlib. Returns the bytes it produced.
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
-            .map(|()| out.len())
-            .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
+        Some(tables) => {
+            let began = std::time::Instant::now();
+            let decoded = stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables));
+            minute::unpacked(began.elapsed(), out.len());
+            decoded.map(|()| out.len()).map_err(|e| fail(request, INVALID_DATA, &e.to_string()))
+        }
         None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
     }
 }
@@ -1050,51 +1319,16 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = simone_tracy::zone!("dstorage: inflate");
-    stats::timed(Phase::Inflate, || inflate_into(source, out))
+    let began = std::time::Instant::now();
+    let done = stats::timed(Phase::Inflate, || inflate_into(source, out));
+    minute::inflated(began.elapsed(), done.unwrap_or(0));
+    done
 }
 
+/// By `SIMONE_DSTORAGE_INFLATE` ([`inflate::inflate`]): whole-buffer,
+/// streaming, or both compared.
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    thread_local! {
-        static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
-            std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
-    }
-    INFLATE.with_borrow_mut(|state| {
-        state.reset(true);
-        // `Inflate::decompress` cannot distinguish a valid empty stream from
-        // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
-        // destination and verify `written <= out_len` afterward.
-        let out_len = out.len();
-        let mut scratch = [0u8; 1];
-        let dest = if out_len == 0 { &mut scratch[..] } else { out };
-        let (mut in_pos, mut out_pos) = (0usize, 0usize);
-        let status = loop {
-            match state.decompress(
-                &source[in_pos..],
-                &mut dest[out_pos..],
-                zlib_rs::InflateFlush::NoFlush,
-            ) {
-                Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
-                Ok(zlib_rs::Status::Ok) => {
-                    let next_in = state.total_in() as usize;
-                    let next_out = state.total_out() as usize;
-                    if next_in == in_pos && next_out == out_pos {
-                        break Ok(zlib_rs::Status::BufError);
-                    }
-                    in_pos = next_in;
-                    out_pos = next_out;
-                }
-                other => break other,
-            }
-        };
-        let written = state.total_out() as usize;
-        match status {
-            Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
-            other => {
-                tracing::debug!(?other, "dstorage: zlib stream");
-                Err(INVALID_DATA)
-            }
-        }
-    })
+    inflate::inflate(source, out).ok_or(INVALID_DATA)
 }
 
 /// The name of the BCPack table file in the release package's `bin\` folder.
@@ -1362,6 +1596,108 @@ mod queue_tests {
         raw.cast()
     }
 
+    /// A request of `size` bytes from a memory source, never run.
+    fn test_req(size: u32) -> Request {
+        Request {
+            options: MEMORY_SOURCE, destination: std::ptr::dangling_mut(), _page_offset: 0, destination_size: size,
+            source: std::ptr::dangling(), offset: 0, source_size: size, intermediate_size: 0, tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    fn status_array_for_test(capacity: u32) -> Array {
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(create_status_array(std::ptr::null(), capacity, std::ptr::null(), std::ptr::null(), &mut raw), S_OK);
+        raw.cast()
+    }
+
+    /// Puts a read of `size` bytes into lane `id`, and submits it.
+    fn push_read(lanes: &mut Lanes, id: u64, size: u32) {
+        lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Read(test_req(size), None));
+        lanes.submit(id);
+    }
+
+    /// Puts `count` reads of `size` bytes and a status entry into lane `id`, and submits them.
+    fn push_batch(lanes: &mut Lanes, id: u64, count: u32, size: u32, array: Array) {
+        let lane = lanes.lanes.get_mut(&id).unwrap();
+        for _ in 0..count {
+            lane.unsubmitted.push(Command::Read(test_req(size), None));
+        }
+        add_ref_instance(array);
+        lane.unsubmitted.push(Command::Status(Status { array, index: 0, submitted: Stamp::now() }));
+        lanes.submit(id);
+    }
+
+    #[test]
+    fn the_small_batch_goes_before_the_one_read_ahead_only_on_request_and_the_oldest_still_moves() {
+        let array = status_array_for_test(1);
+        let starts = |urgent: bool| {
+            let mut lanes = Lanes::new(1 << 30, urgent);
+            // As the title's queues: all of one class.
+            lanes.lanes.insert(1, Lane::new(1, 100));
+            lanes.lanes.insert(2, Lane::new(1, 100));
+            push_batch(&mut lanes, 1, 40, 1 << 20, array);
+            push_batch(&mut lanes, 2, 6, 1 << 20, array);
+            assert_eq!(lanes.waiting, 46);
+            assert_eq!(lanes.lanes[&1].bytes_to_status(), 40 << 20);
+            let order: Vec<u64> = (0..46)
+                .map(|_| {
+                    let job = lanes.start().unwrap();
+                    lanes.finish(&job, Ok(()));
+                    job.lane
+                })
+                .collect();
+            assert_eq!(lanes.waiting, 0);
+            assert!(lanes.lanes.values().all(|l| l.batches.is_empty() && l.loose == 0));
+            order
+        };
+        // The order of before: turns by bytes started.
+        assert_eq!(starts(false)[..6], [1, 2, 1, 2, 1, 2]);
+        // Urgent: the six first, but each fourth start the oldest's.
+        assert_eq!(starts(true)[..9], [2, 2, 2, 1, 2, 2, 2, 1, 1]);
+        release(array);
+    }
+
+    #[test]
+    fn each_class_counts_its_own_turns_for_its_oldest_read() {
+        let mut lanes = Lanes::new(1 << 30, true);
+        lanes.lanes.insert(1, Lane::new(0, 100));
+        lanes.lanes.insert(2, Lane::new(1, 100));
+        for _ in 0..6 {
+            push_read(&mut lanes, 1, 1 << 20);
+            push_read(&mut lanes, 2, 1 << 20);
+        }
+        while let Some(job) = lanes.start() {
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!((lanes.turns[0], lanes.turns[1], lanes.turns[2]), (0, 6, 6));
+    }
+
+    #[test]
+    fn reads_with_no_status_after_them_and_a_later_status_are_one_batch() {
+        let array = status_array_for_test(1);
+        let mut lanes = Lanes::new(1 << 30, true);
+        lanes.lanes.insert(1, Lane::new(1, 100));
+        push_read(&mut lanes, 1, 10);
+        push_read(&mut lanes, 1, 20);
+        assert_eq!(lanes.lanes[&1].bytes_to_status(), 30);
+        let job = lanes.start().unwrap();
+        lanes.finish(&job, Ok(()));
+        assert_eq!(lanes.lanes[&1].bytes_to_status(), 20);
+        push_batch(&mut lanes, 1, 1, 5, array);
+        assert_eq!(lanes.lanes[&1].batches.len(), 1);
+        assert_eq!(lanes.lanes[&1].bytes_to_status(), 25);
+        // A status entry with no read before it waits for none.
+        push_batch(&mut lanes, 1, 0, 0, array);
+        assert_eq!(lanes.lanes[&1].batches.len(), 1);
+        while let Some(job) = lanes.start() {
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!((lanes.waiting, lanes.lanes[&1].bytes_to_status()), (0, 0));
+        assert!(lanes.oldest_waiting().is_none());
+        release(array);
+    }
+
     #[test]
     fn cancelling_a_queue_leaves_an_overlapping_running_read_protected() {
         let (a, b) = (queue_for_test(), queue_for_test());
@@ -1403,6 +1739,71 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn workers_are_capped_by_installed_memory() {
+        assert_eq!(dstorage_workers_for(Some(15), 16), 4);
+        assert_eq!(dstorage_workers_for(Some(16), 16), 4);
+        assert_eq!(dstorage_workers_for(Some(17), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(24), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(25), 16), 12);
+        assert_eq!(dstorage_workers_for(Some(31), 24), 12);
+        assert_eq!(dstorage_workers_for(Some(33), 32), 16);
+        assert_eq!(dstorage_workers_for(Some(64), 32), 16);
+        assert_eq!(dstorage_workers_for(Some(65), 32), 24);
+        assert_eq!(dstorage_workers_for(None, 16), 8);
+        assert_eq!(dstorage_workers_for(Some(32), 4), 4);
+        assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+    }
+
+    #[test]
+    fn workers_are_four_at_most_on_a_small_processor_with_little_memory() {
+        assert_eq!(dstorage_workers_for(Some(15), 12), 4);
+        assert_eq!(dstorage_workers_for(Some(22), 12), 4);
+        assert_eq!(dstorage_workers_for(None, 12), 4);
+        assert_eq!(dstorage_workers_for(Some(15), 8), 4);
+        assert_eq!(dstorage_workers_for(Some(15), 3), 3);
+        // Past 12, as many as the memory lets.
+        assert_eq!(dstorage_workers_for(Some(31), 13), 12);
+        assert_eq!(dstorage_workers_for(Some(31), 20), 12);
+    }
+
+    #[test]
+    fn a_small_processor_with_24_gb_or_more_keeps_six_workers() {
+        // 24 GB (reported 23), 32, 64, 128: min(memory cap, 6), never under it.
+        for gb in [23, 24, 31, 64, 128] {
+            assert_eq!(dstorage_workers_for(Some(gb), 12), 6, "{gb} GiB");
+        }
+        // A Ryzen 5 5600 with 32 GB, whole and with `SIMONE_CPU_RESERVE=1`.
+        assert_eq!(dstorage_workers_for(Some(31), 12), 6);
+        assert_eq!(dstorage_workers_for(Some(31), 10), 6);
+        // Still no more than one a processor.
+        assert_eq!(dstorage_workers_for(Some(31), 6), 6);
+        assert_eq!(dstorage_workers_for(Some(31), 4), 4);
+        assert_eq!(dstorage_workers_for(Some(31), 3), 3);
+        for gb in [23, 24, 31, 64, 128] {
+            for p in 1..=12 {
+                let n = dstorage_workers_for(Some(gb), p);
+                assert!(n <= memory_cap(Some(gb)) && n <= p, "{gb} GiB, {p} processors: {n}");
+                assert!(n >= p.min(memory_cap(Some(gb))).min(ROOMY_SMALL_WORKERS), "{gb} GiB, {p} processors: {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_workers_variable_is_a_count_or_all_and_wins() {
+        assert_eq!(workers_asked(None), WorkersAsked::Default);
+        assert_eq!(workers_asked(Some(" ")), WorkersAsked::Default);
+        assert_eq!(workers_asked(Some("many")), WorkersAsked::Default);
+        assert_eq!(workers_asked(Some(" All ")), WorkersAsked::All);
+        assert_eq!(workers_asked(Some("3")), WorkersAsked::Count(3));
+        assert_eq!(workers_asked(Some("0")), WorkersAsked::Count(1));
+        assert_eq!(workers_asked(Some("900")), WorkersAsked::Count(64));
+        // The count before: one for each usable processor.
+        assert_eq!(workers_to_start(WorkersAsked::All, Some(31), 10), 10);
+        assert_eq!(workers_to_start(WorkersAsked::Count(12), Some(15), 4), 12);
+        assert_eq!(workers_to_start(WorkersAsked::Default, Some(31), 10), 6);
+    }
 
     #[test]
     fn tables_path_prefers_the_variable_then_the_exe_folder() {

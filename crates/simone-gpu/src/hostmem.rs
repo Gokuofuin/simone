@@ -386,9 +386,12 @@ static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
-/// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+/// Once a second (the frame line's): the card's memory's own count and
+/// minute line, in every build (`crate::cardmem::second`); then, with DEBUG
+/// lines on, writes the account's line every [`EVERY`], and at once when
+/// the card's use first passes its budget.
 pub(crate) fn second() {
+    crate::cardmem::second();
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;

@@ -412,17 +412,54 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 }
 
 impl Update {
-    /// Applies the update as one new version of the container.
+    /// Applies the update as one new version of the container, and says in
+    /// the log how long the write took, how long it waited for the save
+    /// operations before it, and on which thread it ran (the thread that
+    /// the title's submit holds for that time).
     fn submit(&self) -> HRESULT {
-        let _saves = saves_lock();
+        let called = std::time::Instant::now();
+        let saves = saves_lock();
+        let began = std::time::Instant::now();
+        let (hr, written) = self.apply();
+        drop(saves);
+        // To 0.1 ms.
+        let ms = |time: std::time::Duration| (time.as_secs_f64() * 1e4).round() / 10.0;
+        let write_ms = ms(began.elapsed());
+        let waited_ms = ms(began - called);
+        // SAFETY: no arguments, cannot fail.
+        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        if hr < 0 {
+            tracing::warn!(
+                container = %self.name,
+                result = format_args!("{:#010x}", hr as u32),
+                write_ms,
+                waited_ms,
+                thread,
+                "game save: the update was not written; the title gets this result"
+            );
+        } else {
+            tracing::info!(
+                container = %self.name,
+                bytes = written,
+                write_ms,
+                waited_ms,
+                thread,
+                "game save: update written and flushed"
+            );
+        }
+        hr
+    }
+
+    /// The update itself, under the lock: the result and the bytes written.
+    fn apply(&self) -> (HRESULT, usize) {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return io_error(&self.dir, &e),
+            Err(e) => return (io_error(&self.dir, &e), 0),
         };
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
-            return NO_ACCESS;
+            return (NO_ACCESS, 0);
         }
         // The blobs after the update: name → new data or the kept file.
         let mut blobs: Vec<(&str, Source<'_>)> = current
@@ -447,7 +484,7 @@ impl Update {
             })
             .sum();
         if written > MAX_UPDATE {
-            return UPDATE_TOO_BIG;
+            return (UPDATE_TOO_BIG, written);
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
             let sizes = v.sizes();
@@ -457,19 +494,19 @@ impl Update {
         let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
         if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
-            return hr;
+            return (hr, written);
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
         let number = current.as_ref().map_or(1, |v| v.number + 1);
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
-            return io_error(&self.dir, &e);
+            return (io_error(&self.dir, &e), written);
         }
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
         }
-        S_OK
+        (S_OK, written)
     }
 }
 
@@ -922,3 +959,41 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::{S_OK, Update, container_dir, current_named};
+
+    #[test]
+    fn an_update_is_one_new_version_and_a_later_update_keeps_the_other_blobs() {
+        let root = std::env::temp_dir().join(format!("simone-save-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // The folder name of a container, as the module makes it.
+        let dir = container_dir(&root, "slot");
+        std::fs::create_dir_all(&dir).unwrap();
+        let update = |changes: Vec<(&str, Option<&[u8]>)>| Update {
+            name: "slot".to_owned(),
+            dir: dir.clone(),
+            display: Some("Slot".to_owned()),
+            changes: changes
+                .into_iter()
+                .map(|(n, d)| (n.to_owned(), d.map(<[u8]>::to_vec)))
+                .collect(),
+        };
+        let both = update(vec![("a", Some(&b"one"[..])), ("b", Some(&b"two!"[..]))]);
+        assert_eq!(both.apply(), (S_OK, 7));
+        let first = current_named(&dir, "slot").unwrap().unwrap();
+        assert_eq!((first.number, first.blobs.clone()), (1, vec!["a".to_owned(), "b".to_owned()]));
+        // The second update writes one blob and keeps the other one.
+        assert_eq!(update(vec![("b", Some(&b"three"[..]))]).apply(), (S_OK, 5));
+        let second = current_named(&dir, "slot").unwrap().unwrap();
+        assert_eq!(second.number, 2);
+        assert_eq!(std::fs::read(second.blob(0)).unwrap(), b"one");
+        assert_eq!(std::fs::read(second.blob(1)).unwrap(), b"three");
+        assert!(!first.dir.exists(), "the old version is removed");
+        // The logged form gives the same result.
+        assert_eq!(update(vec![("a", None)]).submit(), S_OK);
+        assert_eq!(current_named(&dir, "slot").unwrap().unwrap().blobs, vec!["b".to_owned()]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

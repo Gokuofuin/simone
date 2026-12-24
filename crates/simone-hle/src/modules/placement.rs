@@ -50,6 +50,18 @@
 //!   traces.) A host that cannot give each console processor
 //!   a core of its own gets no placement.
 //! - `free`: nothing is bound and no mask is passed on.
+//!
+//! `SIMONE_CPU_RESERVE=<n>` leaves the SMT siblings of the last `n` physical
+//! cores to the rest of the system ([`reserve_cpu`]): the process's affinity
+//! mask is set at the start of the run, before any pool is sized. The three
+//! modes above work inside that mask (they read it with
+//! `GetProcessAffinityMask`). Pools of ours are sized from
+//! `simone_core::cpu::usable_processors`, and the title's own counts
+//! (`GetSystemInfo`, `GetNativeSystemInfo`, `GetActiveProcessorCount`) are
+//! answered from the mask ([`GetSystemInfo`]).
+//!
+//! `SIMONE_TITLE_PRIORITY_CAP` holds the priorities the title gives its
+//! threads at above normal at most ([`SetThreadPriority`]).
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -114,6 +126,169 @@ fn cores() -> &'static Result<[u64; CONSOLE_PROCESSORS], NoCores> {
         }
         cores
     })
+}
+
+/// The fewest physical cores `SIMONE_CPU_RESERVE` leaves to the title.
+const MIN_GAME_CORES: usize = 4;
+
+/// The most cores `SIMONE_CPU_RESERVE` may name.
+const RESERVE_MOST: usize = 64;
+
+/// The number of cores `SIMONE_CPU_RESERVE` names (0: none, also unset and
+/// empty), or the text if it is not a whole number from 0 to 64.
+fn parse_reserve(value: Option<&str>) -> Result<usize, String> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(0),
+        Some(text) => match text.parse::<usize>() {
+            Ok(n) if n <= RESERVE_MOST => Ok(n),
+            _ => Err(text.to_owned()),
+        },
+    }
+}
+
+/// What [`reserve_mask`] decides.
+#[derive(Debug, PartialEq, Eq)]
+struct Reserve {
+    /// The process's new mask.
+    mask: u64,
+    /// The processors taken out of it (not already out).
+    left_out: u64,
+    /// Cores left to the system: `n` asked for, or fewer if the title would
+    /// have less than [`MIN_GAME_CORES`].
+    cores: usize,
+}
+
+/// The affinity mask that leaves the last `reserve` physical cores to the
+/// system. `cores` is the mask of each physical core of the machine (its
+/// SMT siblings together), `allowed` the process's mask now. The cores are
+/// taken in the order of their first processor, from the end: the
+/// machine's, not the process's, so that a second run of this (a title that
+/// starts the program again, which inherits the mask) changes nothing. At
+/// least [`MIN_GAME_CORES`] cores of `allowed` stay: `reserve` is lowered
+/// until they do. `None` if there is nothing to take out.
+fn reserve_mask(cores: &[u64], allowed: u64, reserve: usize) -> Option<Reserve> {
+    let mut cores: Vec<u64> = cores.iter().copied().filter(|&c| c != 0).collect();
+    cores.sort_unstable_by_key(|core| core.trailing_zeros());
+    for n in (1..=reserve.min(cores.len())).rev() {
+        let left_out = cores[cores.len() - n..].iter().fold(0, |all, core| all | core);
+        let mask = allowed & !left_out;
+        let kept = cores.iter().filter(|&&core| core & mask != 0).count();
+        if kept >= MIN_GAME_CORES && mask != allowed {
+            return Some(Reserve { mask, left_out: allowed & left_out, cores: n });
+        }
+        if kept >= MIN_GAME_CORES && mask == allowed {
+            // Already left out (inherited from a first run).
+            return None;
+        }
+    }
+    None
+}
+
+/// `SIMONE_CPU_RESERVE=<n>`: sets the process's affinity mask so that the
+/// SMT siblings of the last `n` physical cores are left to Windows (see
+/// [`reserve_mask`]). Called once, first thing in the run, before any pool
+/// is sized and any thread is placed. Never fails the start: if the host
+/// will not say or will not set the mask, the line in the log says so and
+/// the process keeps all its processors.
+pub fn reserve_cpu() {
+    let value = std::env::var("SIMONE_CPU_RESERVE").ok();
+    let reserve = match parse_reserve(value.as_deref()) {
+        Ok(0) => return,
+        Ok(n) => n,
+        Err(text) => {
+            tracing::warn!(
+                value = text,
+                "SIMONE_CPU_RESERVE: not a whole number from 0 to {RESERVE_MOST}; no processors are left out"
+            );
+            return;
+        }
+    };
+    let Some((allowed, _)) = simone_core::cpu::affinity_masks() else {
+        tracing::warn!("SIMONE_CPU_RESERVE: the host would not say the process's processors; none are left out");
+        return;
+    };
+    let cores = match classed_cores() {
+        Ok(cores) => cores.iter().map(|core| core.1).collect::<Vec<_>>(),
+        Err(_) => {
+            tracing::warn!(
+                "SIMONE_CPU_RESERVE: the host does not describe its cores in one group; none are left out"
+            );
+            return;
+        }
+    };
+    let Some(r) = reserve_mask(&cores, allowed, reserve) else {
+        tracing::info!(
+            reserve,
+            processors = listed(allowed),
+            "SIMONE_CPU_RESERVE: nothing to leave out (the title keeps at least {MIN_GAME_CORES} cores, or the \
+             mask already leaves them out)"
+        );
+        return;
+    };
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let set = host!("kernel32.dll", "SetProcessAffinityMask": extern "system" fn(*mut c_void, usize) -> i32);
+    if set(process, r.mask as usize) == 0 {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "SIMONE_CPU_RESERVE: the host refused the affinity mask; the process keeps all its processors"
+        );
+        return;
+    }
+    tracing::info!(
+        asked = reserve,
+        cores_left_out = r.cores,
+        left_out = listed(r.left_out),
+        mask = format_args!("{:#x}", r.mask),
+        processors = listed(r.mask),
+        "SIMONE_CPU_RESERVE: the process runs on these processors; the others are left to the rest of the system"
+    );
+}
+
+/// `SYSTEM_INFO` (x64): the mask of the processors at 24, their count at 32.
+fn restrict_system_info(info: *mut u8) {
+    if info.is_null() {
+        return;
+    }
+    let Some((process, system)) = simone_core::cpu::affinity_masks() else { return };
+    if let Some((mask, count)) = simone_core::cpu::restricted_view(process, system) {
+        // SAFETY: the title passes a `SYSTEM_INFO` (48 bytes), which the host has filled in.
+        unsafe {
+            info.add(24).cast::<usize>().write_unaligned(mask as usize);
+            info.add(32).cast::<u32>().write_unaligned(count);
+        }
+    }
+}
+
+/// `GetSystemInfo`: the host's answer, with the processors of the process's
+/// affinity mask when the mask is a restriction (`SIMONE_CPU_RESERVE`): the
+/// host counts the machine's processors, and a title sizes its pools from it.
+pub extern "system" fn GetSystemInfo(info: *mut u8) {
+    host!("kernel32.dll", "GetSystemInfo": extern "system" fn(*mut u8))(info);
+    restrict_system_info(info);
+}
+
+/// `GetNativeSystemInfo`: as [`GetSystemInfo`].
+pub extern "system" fn GetNativeSystemInfo(info: *mut u8) {
+    host!("kernel32.dll", "GetNativeSystemInfo": extern "system" fn(*mut u8))(info);
+    restrict_system_info(info);
+}
+
+/// `ALL_PROCESSOR_GROUPS`.
+const ALL_PROCESSOR_GROUPS: u16 = 0xffff;
+
+/// `GetActiveProcessorCount(group)`: the host's answer, or the process's
+/// processors for group 0 and all groups when its affinity mask is a
+/// restriction.
+pub extern "system" fn GetActiveProcessorCount(group: u16) -> u32 {
+    let host = host!("kernel32.dll", "GetActiveProcessorCount": extern "system" fn(u16) -> u32)(group);
+    if group != 0 && group != ALL_PROCESSOR_GROUPS {
+        return host;
+    }
+    match simone_core::cpu::affinity_masks().and_then(|(process, system)| simone_core::cpu::restricted_view(process, system)) {
+        // (A machine of more than one group is not described by one group's mask: left as it is.)
+        Some((_, count)) if u64::from(host) <= 64 => count,
+        _ => host,
+    }
 }
 
 /// `RelationProcessorCore`.
@@ -499,6 +674,212 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// `THREAD_PRIORITY_ABOVE_NORMAL`.
+const ABOVE_NORMAL: i32 = 1;
+/// `THREAD_PRIORITY_TIME_CRITICAL`.
+const TIME_CRITICAL: i32 = 15;
+
+/// The most usable processors at which the cap holds unless asked
+/// otherwise: the count of a six-core processor with two hardware threads a
+/// core. A processor with more has room for the title's highest threads.
+const CAP_PROCESSORS: usize = 12;
+
+/// A title image's priority for a thread, held at above normal at most
+/// ([`capped`]) by `SIMONE_TITLE_PRIORITY_CAP` ([`priority_cap`]). The
+/// title lifts some of its job threads to highest. On the console each has
+/// cores set apart for it, but on a PC of few cores they take the processor
+/// from the threads the title waits on in a frame, and the frame waits on
+/// threads that cannot run. Time critical passes as asked: it is the level
+/// of the title's audio mixer, which must not run late, and a thread cannot
+/// be told for the title's audio at the call.
+///
+/// The title imports this from `api-ms-win-core-processthreads-l1-1-0.dll`
+/// (as its video library does), which this module serves.
+///
+/// A thread the audio module marked as an audio thread of the title
+/// ([`exempt_audio_thread`]) is not capped: its request passes as asked
+/// ([`held`]).
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    if !priority_cap() {
+        return set(thread, priority);
+    }
+    let mut audio = false;
+    let held = held(priority, || {
+        let id = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32);
+        audio = is_exempt_in(&AUDIO_THREAD_IDS, id(thread));
+        audio
+    });
+    count_priority(priority, held, audio);
+    set(thread, held)
+}
+
+/// What a request of the title for `priority` is held at under the cap:
+/// [`capped`], but as asked for an audio thread (`audio` is asked only when
+/// the cap would change the request, so the common request costs no look).
+///
+/// The rule for the cap and the audio module's raise
+/// (`super::audio::mark_audio_thread`, `SIMONE_AUDIO_PRIORITY`): the cap acts
+/// on a thread until the audio module marks it. The mark raises a thread
+/// that runs below the audio priority (a thread the cap held at above
+/// normal too), and from then on the cap leaves that thread's requests
+/// alone, so that a later "highest" of the title does not lower it to above
+/// normal again.
+fn held(priority: i32, audio: impl FnOnce() -> bool) -> i32 {
+    let capped = capped(priority);
+    if capped != priority && audio() { priority } else { capped }
+}
+
+/// The most threads the cap leaves alone for the audio module: the four it
+/// raises at most (`super::audio`'s `MARKED_THREADS`) and as many it finds
+/// at the audio priority or above.
+const AUDIO_THREADS: usize = 8;
+
+/// The ids of the title's audio threads the cap leaves alone (0: free).
+static AUDIO_THREAD_IDS: [std::sync::atomic::AtomicU32; AUDIO_THREADS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; AUDIO_THREADS];
+
+/// Takes the thread `id` out of the cap for the rest of the run: the audio
+/// module raised it for audio work with a deadline, or found it at the audio
+/// priority or above. False when [`AUDIO_THREADS`] others are out already
+/// (the cap then still holds this thread's later requests).
+// (Its caller is compiled only for a Windows build that is not a test.)
+#[cfg_attr(any(test, not(windows)), allow(dead_code))]
+pub(crate) fn exempt_audio_thread(id: u32) -> bool {
+    exempt_in(&AUDIO_THREAD_IDS, id)
+}
+
+/// [`exempt_audio_thread`] on `table`.
+fn exempt_in(table: &[std::sync::atomic::AtomicU32], id: u32) -> bool {
+    if id == 0 {
+        return false;
+    }
+    for slot in table {
+        match slot.compare_exchange(0, id, Relaxed, Relaxed) {
+            Ok(_) => return true,
+            Err(there) if there == id => return true,
+            Err(_) => {}
+        }
+    }
+    false
+}
+
+/// Whether the thread `id` is in `table` (0, an id that could not be read, is not).
+fn is_exempt_in(table: &[std::sync::atomic::AtomicU32], id: u32) -> bool {
+    id != 0 && table.iter().any(|slot| slot.load(Relaxed) == id)
+}
+
+/// `priority` held at above normal at most: highest (and the levels between
+/// it and time critical, which a process of a normal class cannot have)
+/// become above normal. Time critical, the lower levels and the background
+/// mode's begin and end (`0x10000`, `0x20000`) pass as they are.
+fn capped(priority: i32) -> i32 {
+    if priority > ABOVE_NORMAL && priority < TIME_CRITICAL { ABOVE_NORMAL } else { priority }
+}
+
+/// The title's priority requests so far, those of them the cap changed, and
+/// those it left as asked for an audio thread.
+static PRIORITY_CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The least time between two lines of [`count_priority`], in ms.
+const PRIORITY_SAY_MS: u64 = 60_000;
+
+/// Counts a request under the cap, and says the counts in the log when a
+/// request was changed: at the first one, then at most once a minute (the
+/// title sets most of its priorities as its threads start). A request left
+/// as asked for an audio thread (`audio`) has a line of its own, the first
+/// four times.
+fn count_priority(asked: i32, held: i32, audio: bool) {
+    let calls = PRIORITY_CALLS[0].fetch_add(1, Relaxed) + 1;
+    if audio {
+        let passed = PRIORITY_CALLS[2].fetch_add(1, Relaxed) + 1;
+        if passed <= 4 {
+            tracing::info!(
+                "thread priority cap: a request of the title for {asked} passed as asked, because the thread is \
+                 an audio thread (SIMONE_AUDIO_PRIORITY)"
+            );
+        }
+        return;
+    }
+    if asked == held {
+        return;
+    }
+    let changed = PRIORITY_CALLS[1].fetch_add(1, Relaxed) + 1;
+    // (ms since the first request, + 1: 0 is "nothing said yet".)
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    static SAID_AT: AtomicU64 = AtomicU64::new(0);
+    let now = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let said = SAID_AT.load(Relaxed);
+    if !due(said, now) || SAID_AT.compare_exchange(said, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    tracing::info!(
+        "thread priority cap: {changed} of the title's {calls} requests so far were held at above normal (the \
+         last one asked for {asked})"
+    );
+}
+
+/// Whether a line of [`count_priority`] is due at `now` (ms, not 0), the
+/// last one said at `said` (0: none yet).
+fn due(said: u64, now: u64) -> bool {
+    said == 0 || now.saturating_sub(said) >= PRIORITY_SAY_MS
+}
+
+/// `SIMONE_TITLE_PRIORITY_CAP`, read at the title's first request: as
+/// asked, or by the processors the process may use
+/// (`simone_core::cpu::usable_processors`, after `SIMONE_CPU_RESERVE`).
+fn priority_cap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("SIMONE_TITLE_PRIORITY_CAP").ok();
+        let asked = match parse_priority_cap(value.as_deref()) {
+            Ok(asked) => asked,
+            Err(text) => {
+                tracing::warn!(
+                    value = text,
+                    "SIMONE_TITLE_PRIORITY_CAP: none of 0, off, 1 and on; the processor count decides"
+                );
+                None
+            }
+        };
+        let processors = simone_core::cpu::usable_processors();
+        let on = priority_cap_on(asked, processors);
+        if on {
+            tracing::info!(
+                processors,
+                "thread priority cap: on. The title's threads run at above normal at most (time critical is \
+                 kept, for its audio). SIMONE_TITLE_PRIORITY_CAP=0 passes its priorities on as asked"
+            );
+        } else {
+            tracing::info!(
+                processors,
+                "thread priority cap: off. The title's threads run at the priorities it asks for (asked with \
+                 SIMONE_TITLE_PRIORITY_CAP=0, or more than {CAP_PROCESSORS} usable processors; \
+                 SIMONE_TITLE_PRIORITY_CAP=1 holds them at above normal)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether the cap holds: as `asked` ([`parse_priority_cap`]), else with
+/// [`CAP_PROCESSORS`] usable processors or fewer.
+fn priority_cap_on(asked: Option<bool>, processors: usize) -> bool {
+    asked.unwrap_or(processors <= CAP_PROCESSORS)
+}
+
+/// `Some(false)` for `0` or another off word, `Some(true)` for `1` or
+/// another on word, `None` (by the processors) unset or empty; the text if
+/// it is none of them.
+fn parse_priority_cap(value: Option<&str>) -> Result<Option<bool>, String> {
+    let Some(text) = value.map(str::trim).filter(|v| !v.is_empty()) else { return Ok(None) };
+    match text.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Ok(Some(false)),
+        "1" | "on" | "true" | "yes" => Ok(Some(true)),
+        _ => Err(text.to_owned()),
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -507,7 +888,196 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-sysinfo-*",
+            "api-ms-win-core-kernel32-legacy-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(GetSystemInfo),
+            hle_export!(GetNativeSystemInfo),
+            hle_export!(GetActiveProcessorCount),
+            hle_export!(SetThreadPriority),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cores of a Ryzen 5 5600: six cores of two processors each, the
+    /// siblings next to each other.
+    fn six_cores() -> Vec<u64> {
+        (0..6).map(|k| 0b11u64 << (2 * k)).collect()
+    }
+
+    #[test]
+    fn the_title_s_priorities_are_held_at_above_normal_but_time_critical() {
+        // Highest, and the levels only a realtime class has.
+        for asked in 2..15 {
+            assert_eq!(capped(asked), 1, "{asked}");
+        }
+        // Time critical (the audio mixer's), the lower levels and the background mode.
+        for asked in [15, 1, 0, -1, -2, -15, 0x10000, 0x20000] {
+            assert_eq!(capped(asked), asked, "{asked}");
+        }
+    }
+
+    /// The cap and the audio module's raise on one thread: the cap holds the
+    /// title's "highest" at above normal until the thread is marked, the mark
+    /// raises it, and the cap then leaves that thread's requests alone.
+    #[test]
+    fn an_audio_thread_is_out_of_the_cap_and_no_other_thread_is() {
+        use std::sync::atomic::AtomicU32;
+        let table: [AtomicU32; AUDIO_THREADS] = [const { AtomicU32::new(0) }; AUDIO_THREADS];
+        let (mixer, job) = (4242u32, 77u32);
+        // Before the mark: the title's "highest" for the mixer is held at above normal.
+        assert_eq!(held(2, || is_exempt_in(&table, mixer)), 1);
+        // The audio module finds the thread below its priority (2), raises it and marks it.
+        let raise = crate::modules::audio::audio_thread_priority(2, 1, 0);
+        assert_eq!(raise, Some(2));
+        assert!(exempt_in(&table, mixer));
+        // After the mark: the title's "highest" passes, so the raise is not undone.
+        assert_eq!(held(2, || is_exempt_in(&table, mixer)), 2);
+        // The title's own lower request and time critical pass as asked, as for every thread.
+        assert_eq!(held(0, || is_exempt_in(&table, mixer)), 0);
+        assert_eq!(held(15, || is_exempt_in(&table, mixer)), 15);
+        // A job thread stays under the cap.
+        assert_eq!(held(2, || is_exempt_in(&table, job)), 1);
+        // A request the cap does not change does not ask for the thread at all.
+        assert_eq!(held(1, || panic!("no look for a request the cap leaves")), 1);
+        assert_eq!(held(-2, || panic!("no look for a request the cap leaves")), -2);
+    }
+
+    #[test]
+    fn the_threads_out_of_the_cap_are_few_and_each_is_there_once() {
+        use std::sync::atomic::AtomicU32;
+        let table: [AtomicU32; AUDIO_THREADS] = [const { AtomicU32::new(0) }; AUDIO_THREADS];
+        // An id that could not be read is never out of the cap.
+        assert!(!exempt_in(&table, 0));
+        assert!(!is_exempt_in(&table, 0));
+        for id in 1..=AUDIO_THREADS as u32 {
+            assert!(exempt_in(&table, id * 4));
+            // A second mark of the same thread takes no second place.
+            assert!(exempt_in(&table, id * 4));
+        }
+        assert_eq!(table.iter().filter(|slot| slot.load(Relaxed) != 0).count(), AUDIO_THREADS);
+        // The table is full: one more thread stays under the cap.
+        assert!(!exempt_in(&table, 999));
+        assert!(!is_exempt_in(&table, 999));
+        assert!(is_exempt_in(&table, 4));
+    }
+
+    #[test]
+    fn the_priority_cap_is_as_asked_or_left_to_the_processors() {
+        assert_eq!(parse_priority_cap(None), Ok(None));
+        assert_eq!(parse_priority_cap(Some("  ")), Ok(None));
+        for on in ["1", "on", " TRUE ", "yes"] {
+            assert_eq!(parse_priority_cap(Some(on)), Ok(Some(true)), "{on:?}");
+        }
+        for off in ["0", "off", " Off\r", "false", "no"] {
+            assert_eq!(parse_priority_cap(Some(off)), Ok(Some(false)), "{off:?}");
+        }
+        assert_eq!(parse_priority_cap(Some("x")), Err("x".to_owned()));
+    }
+
+    /// Unset, the cap holds with 12 usable processors or fewer; asked, on every count.
+    #[test]
+    fn the_priority_cap_is_by_the_processors_unless_asked() {
+        // A Ryzen 5 5600, whole and with `SIMONE_CPU_RESERVE=1`.
+        assert!(priority_cap_on(None, 12));
+        assert!(priority_cap_on(None, 10));
+        assert!(!priority_cap_on(None, 16));
+        assert!(priority_cap_on(Some(true), 16));
+        assert!(!priority_cap_on(Some(false), 6));
+    }
+
+    #[test]
+    fn a_line_of_the_cap_s_counts_is_due_first_and_then_once_a_minute() {
+        assert!(due(0, 1));
+        assert!(!due(1, 2));
+        assert!(!due(1, PRIORITY_SAY_MS));
+        assert!(due(1, PRIORITY_SAY_MS + 1));
+    }
+
+    /// The title imports `SetThreadPriority` from this API set (read from its
+    /// import table): the name resolves to this module's function.
+    #[test]
+    fn the_title_s_set_thread_priority_import_is_ours() {
+        let ours = SetThreadPriority as *const () as usize;
+        for dll in ["api-ms-win-core-processthreads-l1-1-0.dll", "kernel32.dll", "KERNELBASE.dll"] {
+            assert_eq!(crate::registry::lookup(dll, "SetThreadPriority"), Some(ours), "{dll}");
+        }
+    }
+
+    #[test]
+    fn the_reserve_is_a_whole_number_from_0_to_64() {
+        assert_eq!(parse_reserve(None), Ok(0));
+        assert_eq!(parse_reserve(Some("")), Ok(0));
+        assert_eq!(parse_reserve(Some(" 2 ")), Ok(2));
+        assert_eq!(parse_reserve(Some("0")), Ok(0));
+        assert_eq!(parse_reserve(Some("64")), Ok(64));
+        for bad in ["65", "-1", "1.5", "two", "1c"] {
+            assert_eq!(parse_reserve(Some(bad)), Err(bad.to_owned()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn one_core_takes_both_siblings_of_the_last_core() {
+        let r = reserve_mask(&six_cores(), 0xfff, 1).expect("a reserve");
+        assert_eq!(r, Reserve { mask: 0x3ff, left_out: 0xc00, cores: 1 });
+    }
+
+    #[test]
+    fn two_cores_leave_eight_processors() {
+        let r = reserve_mask(&six_cores(), 0xfff, 2).expect("a reserve");
+        assert_eq!(r.mask, 0xff);
+        assert_eq!(r.mask.count_ones(), 8);
+        assert_eq!(r.left_out, 0xf00);
+        assert_eq!(r.cores, 2);
+    }
+
+    #[test]
+    fn at_least_four_cores_stay() {
+        // Asked for 4 of 6: only 2 can go.
+        let r = reserve_mask(&six_cores(), 0xfff, 4).expect("a reserve");
+        assert_eq!(r.mask, 0xff);
+        assert_eq!(r.cores, 2);
+        // Four cores: none can go.
+        assert_eq!(reserve_mask(&six_cores()[..4], 0xff, 1), None);
+        assert_eq!(reserve_mask(&six_cores()[..4], 0xff, 99), None);
+    }
+
+    #[test]
+    fn nothing_asked_changes_nothing() {
+        assert_eq!(reserve_mask(&six_cores(), 0xfff, 0), None);
+        assert_eq!(reserve_mask(&[], 0, 2), None);
+    }
+
+    #[test]
+    fn a_second_run_with_the_inherited_mask_changes_nothing() {
+        let first = reserve_mask(&six_cores(), 0xfff, 2).expect("a reserve");
+        assert_eq!(reserve_mask(&six_cores(), first.mask, 2), None);
+        // A larger ask the second time is held to the same four cores.
+        assert_eq!(reserve_mask(&six_cores(), first.mask, 4), None);
+    }
+
+    #[test]
+    fn cores_without_pairs_and_unsorted_input_work() {
+        // Eight cores of one processor each, given out of order.
+        let cores: Vec<u64> = [5u64, 0, 7, 2, 1, 6, 3, 4].iter().map(|k| 1 << k).collect();
+        let r = reserve_mask(&cores, 0xff, 2).expect("a reserve");
+        assert_eq!(r.mask, 0x3f);
+        assert_eq!(r.left_out, 0xc0);
+    }
+
+    #[test]
+    fn a_process_already_narrowed_only_loses_what_it_has() {
+        // The process has processors 0 to 9 (five cores); the last core is not in it already.
+        let r = reserve_mask(&six_cores(), 0x3ff, 2);
+        // Taking the last two cores leaves 4 cores of 0x3ff: allowed.
+        assert_eq!(r, Some(Reserve { mask: 0xff, left_out: 0x300, cores: 2 }));
     }
 }

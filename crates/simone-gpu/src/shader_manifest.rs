@@ -102,7 +102,7 @@ fn corpus_id(corpus: &BTreeMap<String, Vec<u8>>) -> String {
 fn translate_all(corpus: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, (String, String)> {
     let work: Vec<(&String, &Vec<u8>)> = corpus.iter().collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = simone_core::cpu::usable_processors();
     let made = std::sync::Mutex::new(BTreeMap::new());
     std::thread::scope(|scope| {
         for _ in 0..threads {

@@ -1287,6 +1287,13 @@ fn pool() -> Option<&'static Pool> {
     *POOL.get_or_init(|| {
         let value = std::env::var("SIMONE_DEFER_WORKERS").ok();
         let (workers, known) = parse_workers(value.as_deref());
+        // The default is no more than the processors the process may use
+        // (`SIMONE_CPU_RESERVE`); a number the owner names is kept.
+        let workers = if value.as_deref().is_none_or(|v| v.trim().is_empty()) {
+            workers.min(simone_core::cpu::usable_processors().max(1))
+        } else {
+            workers
+        };
         if !known {
             tracing::warn!(
                 value = value.as_deref().unwrap_or_default(),

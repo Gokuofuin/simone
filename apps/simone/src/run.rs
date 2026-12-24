@@ -20,6 +20,10 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     simone_hle::modules::lifecycle::wait_for_previous();
+    // SIMONE_CPU_RESERVE: processors left to Windows, before any pool is sized.
+    simone_hle::modules::placement::reserve_cpu();
+    // SIMONE_KEEP_RESIDENT: a hard minimum working set, so that Windows does not empty it.
+    simone_hle::modules::resident::keep_resident();
     let cfg = simone_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = simone_loader::prepare(&original)?;
@@ -211,6 +215,7 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::detail(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]

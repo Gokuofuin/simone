@@ -25,6 +25,27 @@ pub(super) enum Phase {
     Store,
 }
 
+/// When a request or status entry was submitted: in every build (the
+/// minute's line, [`super::minute`], says the waits of a release build too).
+#[derive(Clone, Copy)]
+pub(crate) struct Stamp(std::time::Instant);
+
+impl Stamp {
+    pub(crate) fn now() -> Stamp {
+        Stamp(std::time::Instant::now())
+    }
+
+    /// When it was.
+    pub(crate) fn at(self) -> std::time::Instant {
+        self.0
+    }
+
+    /// The time since the stamp.
+    pub(crate) fn elapsed(&self) -> std::time::Duration {
+        self.0.elapsed()
+    }
+}
+
 /// How a request was served.
 #[derive(Clone, Copy)]
 pub(super) enum Served {
@@ -45,17 +66,7 @@ pub(super) use off::*;
 
 #[cfg(not(feature = "diagnostics"))]
 mod off {
-    use super::{Phase, Served};
-
-    /// When a request or status entry was submitted (nothing kept).
-    #[derive(Clone, Copy)]
-    pub(crate) struct Stamp;
-
-    impl Stamp {
-        pub(crate) fn now() -> Stamp {
-            Stamp
-        }
-    }
+    use super::{Phase, Served, Stamp};
 
     pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
         f()
@@ -75,17 +86,7 @@ mod on {
     use std::time::Instant;
 
     use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, store};
-    use super::{Phase, Served};
-
-    /// When a request or status entry was submitted.
-    #[derive(Clone, Copy)]
-    pub(crate) struct Stamp(Instant);
-
-    impl Stamp {
-        pub(crate) fn now() -> Stamp {
-            Stamp(Instant::now())
-        }
-    }
+    use super::{Phase, Served, Stamp};
 
     const PHASES: usize = 5;
     /// Plain, decoded, stored (failed requests are counted, not timed).
@@ -145,7 +146,7 @@ mod on {
 
     /// A worker takes a request submitted at `queued`.
     pub(crate) fn started(queued: Stamp) {
-        push(&QUEUE_US, queued.0.elapsed().as_micros());
+        push(&QUEUE_US, queued.elapsed().as_micros());
         SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
     }
 
@@ -190,7 +191,7 @@ mod on {
     }
 
     pub(crate) fn status_written(submitted: Stamp) {
-        push(&STATUS_US, submitted.0.elapsed().as_micros());
+        push(&STATUS_US, submitted.elapsed().as_micros());
     }
 
     /// Requests waiting for a worker after a submission.
