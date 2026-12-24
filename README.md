@@ -4,6 +4,8 @@ simone is a compatibility layer. It runs Xbox Series titles natively on Windows,
 
 simone runs on NVIDIA, AMD Radeon and Intel Arc cards.
 
+Website and download: <https://getsimone.pages.dev>
+
 **This repository contains no game files, game code or game assets.** You supply your own files. simone is not affiliated with or endorsed by any game developer or publisher.
 
 ---
