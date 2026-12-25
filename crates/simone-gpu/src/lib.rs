@@ -17,12 +17,14 @@
 
 mod submitzones;
 pub mod framewaits;
+pub mod frametrace;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
 mod amdgen;
 mod askwhy;
 mod texheap;
+mod threadprio;
 mod barriers;
 mod byteviews;
 mod pix;
@@ -79,6 +81,7 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
+pub(crate) mod gpupasses;
 mod phasetimes;
 mod cpusample;
 mod tablehits;

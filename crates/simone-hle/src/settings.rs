@@ -53,9 +53,27 @@ struct Opt {
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
+    /// The variable that fixes the option: its own, or [`SET_VARIABLE`].
+    fixed_by: Option<&'static str>,
 }
 
 impl Opt {
+    /// The option of `def` with no value of the file yet, and the value of
+    /// its own variable if the environment has one.
+    fn of(def: &'static Setting) -> Opt {
+        let env = env(def);
+        let fixed_by = def.env.filter(|_| env.is_some());
+        Opt {
+            def,
+            wanted: None,
+            running: None,
+            queued: None,
+            title: None,
+            env,
+            fixed_by,
+        }
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
@@ -315,6 +333,85 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     }
 }
 
+/// The variable that gives values of options of the settings file for one
+/// run: `key=value` pairs with `;` between them, as
+/// `SIMONE_SET=bvh_quality=low;rt_dynamic_shadows=off`. The file is not
+/// changed. An option's own variable wins over it.
+const SET_VARIABLE: &str = "SIMONE_SET";
+
+/// The pairs of [`SET_VARIABLE`]'s text, in its order: each key in lower
+/// case and its value, trimmed. `Err` has the first part that is not a
+/// `key=value` pair with a key and a value.
+fn set_pairs(text: &str) -> Result<Vec<(String, String)>, String> {
+    let mut pairs = Vec::new();
+    for part in text.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        match part.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
+            Some((key, value)) if !key.is_empty() && !value.is_empty() => {
+                pairs.push((key.to_ascii_lowercase(), value.to_owned()));
+            }
+            _ => return Err(part.to_owned()),
+        }
+    }
+    Ok(pairs)
+}
+
+/// The number that a value of [`SET_VARIABLE`] gives `s`: one of the
+/// option's values, by its text or its number, as the settings file takes
+/// it. A float field of the title's settings block also takes each number
+/// from its lowest to its highest value. `None` for `default` and for a
+/// text that is no value of the option.
+fn set_value(s: &Setting, text: &str) -> Option<f64> {
+    match parse(s, text.trim()) {
+        Some(Some(i)) => Some(s.choices[i].value),
+        Some(None) => None,
+        None => match s.target {
+            Target::Field {
+                kind: Kind::F32, ..
+            } => field_value(s, Kind::F32, text),
+            _ => None,
+        },
+    }
+}
+
+/// Puts the values of [`SET_VARIABLE`] (`text`) into `opts` as values that
+/// the environment fixes, and gives the warnings for the parts it did not
+/// use.
+fn apply_set(opts: &mut [Opt], text: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let pairs = match set_pairs(text) {
+        Ok(pairs) => pairs,
+        Err(part) => {
+            warnings.push(format!(
+                "`{part}` is not a `key=value` pair, the variable is not used"
+            ));
+            return warnings;
+        }
+    };
+    for (key, value) in pairs {
+        let Some(o) = opts.iter_mut().find(|o| o.def.key == key) else {
+            warnings.push(format!(
+                "`{key}` is not a key of the settings file, not used"
+            ));
+            continue;
+        };
+        if let Some(var) = o.fixed_by.filter(|var| *var != SET_VARIABLE) {
+            warnings.push(format!("{key} is fixed by {var}, `{key}={value}` not used"));
+            continue;
+        }
+        match set_value(o.def, &value) {
+            Some(v) => {
+                o.env = Some((value, v));
+                o.fixed_by = Some(SET_VARIABLE);
+            }
+            None => warnings.push(format!(
+                "`{value}` is not a value of {key} ({}), not used",
+                file::values(o.def)
+            )),
+        }
+    }
+    warnings
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
@@ -454,17 +551,12 @@ pub fn load(path: PathBuf) {
         }
     };
     let file = file::File::parse(&text);
-    let mut opts: Vec<Opt> = SETTINGS
-        .iter()
-        .map(|def| Opt {
-            def,
-            wanted: None,
-            running: None,
-            queued: None,
-            title: None,
-            env: env(def),
-        })
-        .collect();
+    let mut opts: Vec<Opt> = SETTINGS.iter().map(Opt::of).collect();
+    if let Ok(text) = std::env::var(SET_VARIABLE) {
+        for warning in apply_set(&mut opts, &text) {
+            tracing::warn!("settings: {SET_VARIABLE}: {warning}");
+        }
+    }
     for line in file.strays() {
         tracing::warn!(
             "settings: {} line {line}: not a `key = value` line, ignored",
@@ -509,7 +601,7 @@ pub fn load(path: PathBuf) {
         .filter_map(|o| {
             o.env
                 .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
+                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.fixed_by.unwrap_or_default()))
         })
         .collect();
     println!(
@@ -533,7 +625,9 @@ pub fn load(path: PathBuf) {
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         let given = match (&o.env, o.running) {
-            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            (Some((_, v)), _) => {
+                format!("{} from {}", o.number(*v), o.fixed_by.unwrap_or_default())
+            }
             (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
             (None, None) => "the title's own, its saved setting".to_owned(),
         };
@@ -998,6 +1092,85 @@ mod tests {
         assert_eq!(field_value(switch, Kind::Bool, "off"), Some(0.0));
         assert_eq!(field_value(switch, Kind::Bool, "1"), Some(1.0));
         assert_eq!(field_value(switch, Kind::Bool, "2"), None);
+    }
+
+    #[test]
+    fn the_set_variable_gives_pairs_of_key_and_value() {
+        assert_eq!(
+            set_pairs(" BVH_Quality = low ; rt_local_shadows=off;; lod_scale=0.6 "),
+            Ok(vec![
+                ("bvh_quality".to_owned(), "low".to_owned()),
+                ("rt_local_shadows".to_owned(), "off".to_owned()),
+                ("lod_scale".to_owned(), "0.6".to_owned()),
+            ])
+        );
+        assert_eq!(set_pairs(""), Ok(Vec::new()));
+        assert_eq!(
+            set_pairs("upscaler_mode=ultra performance"),
+            Ok(vec![(
+                "upscaler_mode".to_owned(),
+                "ultra performance".to_owned()
+            )])
+        );
+        assert_eq!(set_pairs("bvh_quality"), Err("bvh_quality".to_owned()));
+        assert_eq!(set_pairs("a=1;=2"), Err("=2".to_owned()));
+        assert_eq!(set_pairs("a=1;b="), Err("b=".to_owned()));
+    }
+
+    #[test]
+    fn a_value_of_the_set_variable_is_a_value_of_the_option() {
+        let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect("the option");
+        assert_eq!(set_value(find("bvh_quality"), "low"), Some(0.0));
+        assert_eq!(set_value(find("bvh_quality"), "3"), Some(3.0));
+        assert_eq!(set_value(find("bvh_quality"), "4"), None);
+        assert_eq!(set_value(find("rt_dynamic_shadows"), "off"), Some(0.0));
+        assert_eq!(set_value(find("rt_dynamic_shadows"), "2"), None);
+        // A float field takes a number between its listed values.
+        assert_eq!(set_value(find("lod_scale"), "0.6"), Some(0.6));
+        assert_eq!(set_value(find("lod_scale"), "9"), None);
+        // One of the layer's own options takes its listed values only.
+        assert_eq!(
+            set_value(find("upscaler_mode"), "ultra performance"),
+            Some(1.0 / 3.0)
+        );
+        assert_eq!(set_value(find("upscaler_mode"), "0.4"), None);
+        assert_eq!(set_value(find("frame_generation"), "off"), Some(0.0));
+        assert_eq!(set_value(find("frame_generation"), "default"), None);
+    }
+
+    #[test]
+    fn the_set_variable_fixes_options_and_an_own_variable_wins() {
+        let opt = |key: &str| Opt {
+            def: SETTINGS.iter().find(|s| s.key == key).expect("the option"),
+            wanted: None,
+            running: None,
+            queued: None,
+            title: None,
+            env: None,
+            fixed_by: None,
+        };
+        let mut opts = vec![opt("bvh_quality"), opt("lod_scale"), opt("motion_blur")];
+        // As if SIMONE_LOD_SCALE=0.5 fixed the scale.
+        opts[1].env = Some(("0.5".to_owned(), 0.5));
+        opts[1].fixed_by = opts[1].def.env;
+        let warnings = apply_set(
+            &mut opts,
+            "bvh_quality=low;lod_scale=0.25;motion_blur=7;no_such_key=1",
+        );
+        assert_eq!(opts[0].written(), Some(0.0));
+        assert_eq!(opts[0].fixed_by, Some(SET_VARIABLE));
+        assert_eq!(
+            opts[1].written(),
+            Some(0.5),
+            "the option's own variable wins"
+        );
+        assert_eq!(opts[2].written(), None);
+        assert_eq!(opts[2].fixed_by, None);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        // A text that is no list of pairs changes nothing.
+        let mut opts = vec![opt("bvh_quality")];
+        assert_eq!(apply_set(&mut opts, "bvh_quality").len(), 1);
+        assert_eq!(opts[0].written(), None);
     }
 
     #[test]

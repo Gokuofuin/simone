@@ -33,7 +33,8 @@
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
 //!   slowly, so nothing here moves it (`crate::pager` steps a budget it
-//!   lowered up while the card has room, and down only in a pause); the
+//!   lowered up while the card has room, and back down a step at a time, never below where it
+//!   started, when the card is over its target); the
 //!   player can ask for coarser
 //!   streamed textures (the texture detail, [`ask_texture_drop`]), which the
 //!   title then streams by its own level choice;
@@ -323,6 +324,110 @@ pub(crate) fn by_class(a: &crate::hostmem::Account, kept: u64, used: u64) -> [u6
     by
 }
 
+/// Presents that got no back buffer from the swap chain ([`said_some`]).
+pub(crate) static NO_BACK_BUFFER: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a failure that leaves the picture or a part of it not shown, and says it with a warning
+/// at the first, second, fourth, eighth... time: a release build's log had no word of these.
+pub(crate) fn said_some(count: &AtomicU64, what: &str) {
+    let n = count.fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!(times = n, "{what} (said at 1, 2, 4, ... times)");
+    }
+}
+
+/// `SIMONE_TEST_CARD_BALLAST_MB=<n>` with `SIMONE_TEST_CARD_BALLAST_AFTER_S=<s>`: a test takes
+/// `n` MiB of the card's memory away once the world has run for `s` seconds (60 where not named),
+/// and with `SIMONE_TEST_CARD_BALLAST_FOR_S=<t>` gives it back `t` seconds of the world later (0 or
+/// not named: never). The bytes, and the two times in seconds. Not set, 0 or not a number: none.
+/// At most 16 GiB.
+fn ballast_asked(
+    mb: Option<&str>,
+    after: Option<&str>,
+    held: Option<&str>,
+) -> Option<(u64, u64, u64)> {
+    let seconds = |v: Option<&str>| v.and_then(|v| v.trim().parse::<u64>().ok());
+    let mb = seconds(mb).filter(|&mb| mb != 0)?;
+    Some((
+        mb.min(16 << 10) << 20,
+        seconds(after).unwrap_or(60),
+        seconds(held).unwrap_or(0),
+    ))
+}
+
+/// The test's ballast ([`ballast_asked`]): heaps of the card's memory that nothing uses, made in
+/// [`second`] once the world has run long enough, and held to the end or for the time named. It
+/// puts the card over its target as a long session does, in a test of minutes.
+fn ballast() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    static ASKED: std::sync::LazyLock<Option<(u64, u64, u64)>> = std::sync::LazyLock::new(|| {
+        ballast_asked(
+            std::env::var("SIMONE_TEST_CARD_BALLAST_MB").ok().as_deref(),
+            std::env::var("SIMONE_TEST_CARD_BALLAST_AFTER_S")
+                .ok()
+                .as_deref(),
+            std::env::var("SIMONE_TEST_CARD_BALLAST_FOR_S")
+                .ok()
+                .as_deref(),
+        )
+    });
+    static WORLD_SECONDS: AtomicU64 = AtomicU64::new(0);
+    static HELD: Mutex<Vec<ID3D12Heap>> = Mutex::new(Vec::new());
+    let Some((bytes, after, hold)) = *ASKED else {
+        return;
+    };
+    if !crate::pager::world_runs() {
+        return;
+    }
+    let world = WORLD_SECONDS.fetch_add(1, Relaxed) + 1;
+    let mut held = HELD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if hold != 0 && world == after.max(1) + hold && !held.is_empty() {
+        held.clear();
+        tracing::warn!(
+            "card memory: TEST: the card's memory taken away by SIMONE_TEST_CARD_BALLAST_MB is \
+             given back after {hold} s of the world (SIMONE_TEST_CARD_BALLAST_FOR_S)"
+        );
+        return;
+    }
+    if world != after.max(1) {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    const PIECE: u64 = 256 << 20;
+    let (mut made, before) = (0u64, figures().map_or(0, |f| f.used));
+    while made < bytes {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: PIECE.min(bytes - made),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let result = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+        let Some(heap) = result.ok().and(heap) else {
+            break;
+        };
+        made += desc.SizeInBytes;
+        held.push(heap);
+    }
+    tracing::warn!(
+        "card memory: TEST: {} MB of the card's memory taken away by SIMONE_TEST_CARD_BALLAST_MB \
+         ({} MB asked for) after {} s of the world; the card had {} MB in use before",
+        made >> 20,
+        bytes >> 20,
+        after,
+        before >> 20
+    );
+}
+
 /// Seconds since the last minute line at which the use was over the target
 /// ([`second`]), and when that line was written.
 static OVER_SECONDS: AtomicU64 = AtomicU64::new(0);
@@ -363,6 +468,27 @@ fn minute_text(
     )
 }
 
+/// The second minute line's text: the card's bytes pool by pool (`on_card`, largest first, by the
+/// pools' names in the code), the free space of the layer's heaps there, and what the system
+/// counts in use (`used`) and no pool names. The classes' line sums the pools; a class that grows
+/// over a session is found here by its pool. A pool under 1 MB is left out.
+fn pools_text(on_card: &[(Pool, u64)], free: u64, used: u64) -> String {
+    use crate::minute::mb;
+    let named: u64 = on_card.iter().map(|&(_, bytes)| bytes).sum::<u64>() + free;
+    let pools = on_card
+        .iter()
+        .filter(|&&(_, bytes)| bytes >= 1 << 20)
+        .map(|&(pool, bytes)| format!("{pool:?} {} MB", mb(bytes)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "card memory by pool, last minute: {pools}; free in the layer's heaps {} MB; named by no \
+         pool (the runtime, the driver, pipelines, the swap chain) {} MB",
+        mb(free),
+        mb(used.saturating_sub(named)),
+    )
+}
+
 /// Once a second, in every build (`crate::hostmem::second`): counts a second
 /// with the use over the target, and once a minute says the card's memory
 /// at INFO (a release build's log has no other word of it). The figures are
@@ -371,6 +497,7 @@ fn minute_text(
 /// the mip handles keep for readers without their lock
 /// (`crate::mips::kept_now`).
 pub(crate) fn second() {
+    ballast();
     let f = figures();
     if f.is_some_and(|f| f.used > f.target()) {
         OVER_SECONDS.fetch_add(1, Relaxed);
@@ -390,6 +517,11 @@ pub(crate) fn second() {
     tracing::info!(
         "{}",
         minute_text(&f, &by_class(&a, kept, f.used), kept, a.streamed_free, over)
+    );
+    let card = crate::hostmem::Place::Card;
+    tracing::info!(
+        "{}",
+        pools_text(&a.largest(card), a.free[card as usize], f.used)
     );
 }
 
@@ -481,6 +613,52 @@ mod tests {
         assert_eq!(by[Class::Cache as usize], 100 * MIB);
         assert_eq!(by[Class::TitleDemand as usize], 0);
         assert_eq!(by[Class::Required as usize], 0);
+    }
+
+    #[test]
+    fn the_pools_line_names_each_pool_the_free_space_and_the_unnamed() {
+        const MIB: u64 = 1 << 20;
+        let on_card = [
+            (Pool::Textures, 1900 * MIB),
+            (Pool::Streamed, 1614 * MIB),
+            (Pool::RayTracing, 700 * MIB),
+            (Pool::Sharpen, MIB / 2),
+        ];
+        assert_eq!(
+            pools_text(&on_card, 861 * MIB, 7254 * MIB),
+            "card memory by pool, last minute: Textures 1900 MB, Streamed 1614 MB, RayTracing 700 \
+             MB; free in the layer's heaps 861 MB; named by no pool (the runtime, the driver, \
+             pipelines, the swap chain) 2178 MB"
+        );
+        // The system's count under what the pools name (two counts read apart): no underflow.
+        assert!(pools_text(&on_card, 0, MIB).ends_with(" 0 MB"));
+    }
+
+    #[test]
+    fn the_test_ballast_is_megabytes_after_seconds_of_the_world() {
+        assert_eq!(ballast_asked(None, None, None), None);
+        assert_eq!(ballast_asked(Some("0"), Some("5"), None), None);
+        assert_eq!(ballast_asked(Some("lots"), None, None), None);
+        assert_eq!(
+            ballast_asked(Some(" 1500 "), None, None),
+            Some((1500 << 20, 60, 0))
+        );
+        assert_eq!(
+            ballast_asked(Some("1500"), Some(" 90 "), None),
+            Some((1500 << 20, 90, 0))
+        );
+        assert_eq!(
+            ballast_asked(Some("1500"), Some("x"), Some("y")),
+            Some((1500 << 20, 60, 0))
+        );
+        assert_eq!(
+            ballast_asked(Some("99999999"), Some("0"), None),
+            Some((16 << 30, 0, 0))
+        );
+        assert_eq!(
+            ballast_asked(Some("1500"), Some("90"), Some(" 600 ")),
+            Some((1500 << 20, 90, 600))
+        );
     }
 
     #[test]

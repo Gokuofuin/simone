@@ -121,6 +121,8 @@ extern "system" fn fence_wait_detour(
             return;
         }
     }
+    // (The frame trace, `SIMONE_FRAME_TRACE`: the time blocked for the card.)
+    let _traced = simone_gpu::frametrace::timed(simone_gpu::frametrace::Count::FenceWaitUs);
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {
@@ -195,19 +197,228 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
 /// Whether the title is in its mode without an audio output, as the last
 /// [`audio_output_mode`] saw it.
 static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// When it entered that mode, in milliseconds since [`output_clock`]'s start.
+static AUDIO_NO_OUTPUT_SINCE: AtomicU64 = AtomicU64::new(0);
+/// Whether [`audio_mix_unlock`] placed [`audio_output_mode`] at the mode's setter.
+static AUDIO_MODE_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The way back out of the title's mode without an audio output
+/// (`simone_game::hooks::AudioOutputReturn`), once [`audio_output_return`]
+/// has found the build's code as its table says.
+struct OutputReturn {
+    base: usize,
+    table: simone_game::hooks::AudioOutputReturn,
+    /// The thread of [`output_watch`], parked until the title's audio
+    /// thread enters the mode.
+    watcher: std::thread::Thread,
+}
+
+static OUTPUT_RETURN: std::sync::OnceLock<OutputReturn> = std::sync::OnceLock::new();
+/// The title's audio engine, as its audio thread last passed it into the mode's setter.
+static AUDIO_ENGINE: AtomicUsize = AtomicUsize::new(0);
+/// Entries of the title's audio thread into the mode: what the watcher's park waits on.
+static OUTPUT_LOSSES: AtomicU64 = AtomicU64::new(0);
+
+fn output_clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
 
 /// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
-/// gives up on an audio output, and when it has one again after that.
+/// gives up on an audio output, and when it has one again after that. When
+/// the title's audio thread gives up (the host's last playback endpoint
+/// went away), it also sets the byte that makes the title's recovery
+/// thread leave the mode after its next good setup, and wakes
+/// [`output_watch`].
 unsafe extern "C" fn audio_output_mode(regs: *mut simone_loader::callhook::Regs) {
     // SAFETY: the thunk passes its saved registers.
-    let on = unsafe { (*regs).rdx } & 0xFF != 0;
+    let (engine, on, ret) = unsafe { ((*regs).rcx as usize, (*regs).rdx & 0xFF != 0, (*regs).ret as usize) };
+    let back = OUTPUT_RETURN.get().filter(|r| on && ret == r.base + r.table.loop_return());
+    if let Some(r) = back {
+        // SAFETY: a byte of the image's data, which the table places (the
+        // recovery thread's check of it was read at the install); the
+        // title's own start writes the same 1 there, and its threads read
+        // it one byte at a time.
+        unsafe { ((r.base + r.table.setup_flag) as *mut u8).write_volatile(1) };
+        AUDIO_ENGINE.store(engine, Ordering::Relaxed);
+        OUTPUT_LOSSES.fetch_add(1, Ordering::Release);
+        r.watcher.unpark();
+    }
     let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
     if on && !was {
-        tracing::warn!(
-            "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
-        );
+        AUDIO_NO_OUTPUT_SINCE.store(output_clock(), Ordering::Relaxed);
+        if back.is_some() {
+            tracing::warn!(
+                "audio: Windows has no playback device that the title can use, and the title runs without sound. The sound comes back when Windows has a playback device again (SIMONE_AUDIO_OUTPUT_RETURN=0 turns this off)"
+            );
+        } else {
+            tracing::warn!(
+                "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
+            );
+        }
     } else if !on && was {
-        tracing::info!("audio: the title has an output again");
+        let seconds = output_clock().saturating_sub(AUDIO_NO_OUTPUT_SINCE.load(Ordering::Relaxed)) as f64 / 1000.0;
+        tracing::info!("audio: the title has an output again, after {seconds:.1} s without one");
+    }
+}
+
+/// `SIMONE_AUDIO_OUTPUT_RETURN`: on unless an off word (`0`, `off`, `false`, `no`).
+fn parse_audio_output_return(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// What the title's audio engine at `engine` says of its outputs; `None`
+/// if no engine is known yet (0) or its memory is not there (the title is
+/// at its end).
+fn output_state(table: &simone_game::hooks::AudioOutputReturn, engine: usize) -> Option<simone_game::hooks::OutputState> {
+    if engine == 0 {
+        return None;
+    }
+    let byte = |at: usize| {
+        let mut b = [0u8; 1];
+        simone_loader::peek(engine + at, &mut b).then_some(b[0])
+    };
+    let mut endpoints = [0u8; 4];
+    if !simone_loader::peek(engine + table.endpoints, &mut endpoints) {
+        return None;
+    }
+    Some(simone_game::hooks::OutputState {
+        no_output: byte(table.mode)? != 0,
+        endpoints: u32::from_le_bytes(endpoints),
+        recovering: byte(table.recovering)? & 1 != 0,
+        recovered: byte(table.recovered)? & 1 != 0,
+    })
+}
+
+/// The thread that watches the title's mode without an output
+/// (`simone_game::hooks::OutputWatch`): parked while the title has an
+/// output, one look every half second from an entry of the title's audio
+/// thread into the mode until the engine has left it.
+fn output_watch() {
+    use simone_game::hooks::{OutputAction, OutputWatch};
+    let mut seen = 0;
+    loop {
+        let losses = OUTPUT_LOSSES.load(Ordering::Acquire);
+        let Some(r) = OUTPUT_RETURN.get().filter(|_| losses != seen) else {
+            // The hook counts, then unparks: a loss between the load and
+            // this park leaves the token, and the park returns at once.
+            std::thread::park();
+            continue;
+        };
+        let mut watch = OutputWatch::default();
+        let mut looks_out = 0;
+        // Each change of what the engine says, for the session log (a
+        // stay in the mode has a handful; the count bounds a state that
+        // flips).
+        let mut said = None;
+        let mut lines = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(OutputWatch::LOOK_MS));
+            let engine = AUDIO_ENGINE.load(Ordering::Relaxed);
+            let Some(state) = output_state(&r.table, engine) else { break };
+            if said != Some(state) && lines < 16 {
+                said = Some(state);
+                lines += 1;
+                tracing::info!(
+                    no_output = state.no_output,
+                    endpoints = state.endpoints,
+                    recovering = state.recovering,
+                    recovered = state.recovered,
+                    "audio: the title's view of its outputs"
+                );
+            }
+            if !state.no_output {
+                // The hook runs before the setter's store: the first look can be early.
+                looks_out += 1;
+                if looks_out < 2 {
+                    continue;
+                }
+                if watch.asks() > 0 {
+                    tracing::info!("audio: the title left its mode without an output after simone asked for a new setup");
+                }
+                break;
+            }
+            looks_out = 0;
+            match watch.look(state) {
+                OutputAction::Nothing => {}
+                OutputAction::AskForSetup => {
+                    // The same state once more, at the write: a recovery
+                    // that started since the look gets no second request.
+                    if output_state(&r.table, engine).is_some_and(|s| s.stuck()) {
+                        // SAFETY: the setup flag is a byte of the image's
+                        // data and `change_pending` a byte of the engine,
+                        // both polled by the title's threads; the title's
+                        // own request (the table's `request`) writes the
+                        // same 1 in the same state.
+                        let asked = unsafe {
+                            simone_loader::poke(r.base + r.table.setup_flag, &[1])
+                                && simone_loader::poke(engine + r.table.change_pending, &[1])
+                        };
+                        tracing::info!(
+                            endpoints = state.endpoints,
+                            asked,
+                            "audio: Windows has a playback device again, but the title still runs without sound: simone asked it to set its outputs up again"
+                        );
+                    }
+                }
+                OutputAction::GiveUp => tracing::warn!(
+                    "audio: the title still runs without sound after {} requests for a new setup of its outputs: restart the game to get the sound back",
+                    OutputWatch::MAX_ASKS
+                ),
+            }
+        }
+        seen = losses;
+    }
+}
+
+/// Makes the title's sound come back after the host's last playback
+/// endpoint went away and returned (`simone_game::hooks::AudioOutputReturn`),
+/// if it is a build we have the places for: without it the title stays
+/// silent from such a loss until it restarts. It changes no title code:
+/// it reads the code the table names, and [`audio_output_mode`] (placed by
+/// [`audio_mix_unlock`]) and [`output_watch`] do the work when the loss
+/// happens. `SIMONE_AUDIO_OUTPUT_RETURN=0` turns it off. Call before the
+/// title runs, and after [`audio_mix_unlock`].
+pub fn audio_output_return(blake3_hex: &str, base: usize) {
+    if !parse_audio_output_return(std::env::var("SIMONE_AUDIO_OUTPUT_RETURN").ok().as_deref()) {
+        tracing::info!(
+            "audio: output return off (SIMONE_AUDIO_OUTPUT_RETURN=0): after a loss of every playback device the title stays silent until it restarts"
+        );
+        return;
+    }
+    let Some(table) = simone_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_output_return) else {
+        tracing::debug!("hook: none for this build (audio output return)");
+        return;
+    };
+    if !AUDIO_MODE_WATCHED.load(Ordering::Relaxed) {
+        tracing::warn!("hook: audio output return not placed: the title's change of its output mode is not watched");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; reads of its code.
+    let differs = |rva: usize, bytes: &[u8]| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) } != bytes;
+    let places = [
+        ("the recovery thread's check", table.leave_check.rva, &table.leave_check.bytes[..]),
+        ("the request for a new setup", table.request.rva, &table.request.bytes[..]),
+        ("the audio thread's endpoint count", table.endpoints_check.rva, &table.endpoints_check.bytes[..]),
+        ("the audio thread's entry into the mode", table.loop_entry.rva, &table.loop_entry.bytes[..]),
+        ("the store of the mode", table.mode_store.rva, &table.mode_store.bytes[..]),
+    ];
+    if let Some((what, rva, _)) = places.iter().find(|(_, rva, bytes)| differs(*rva, bytes)) {
+        tracing::warn!("hook: audio output return not placed: {what} at title+{rva:#x} is not the code of the table");
+        return;
+    }
+    let watcher = match std::thread::Builder::new().name("simone audio output".into()).spawn(output_watch) {
+        Ok(handle) => handle.thread().clone(),
+        Err(e) => {
+            tracing::warn!("hook: audio output return not placed: no thread for its watch: {e}");
+            return;
+        }
+    };
+    if OUTPUT_RETURN.set(OutputReturn { base, table, watcher }).is_ok() {
+        tracing::info!(
+            "hook: audio output return placed: the title's sound comes back after a loss of every playback device (SIMONE_AUDIO_OUTPUT_RETURN; =0 turns it off)"
+        );
     }
 }
 
@@ -230,8 +441,9 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet; `hook_entry` checks the prologue,
     // which is whole instructions without a relative operand.
-    if let Err(e) = unsafe { simone_loader::callhook::hook_entry(base + f.rva, f.entry, audio_output_mode) } {
-        tracing::warn!("hook: audio output mode not watched: {e}");
+    match unsafe { simone_loader::callhook::hook_entry(base + f.rva, f.entry, audio_output_mode) } {
+        Ok(()) => AUDIO_MODE_WATCHED.store(true, Ordering::Relaxed),
+        Err(e) => tracing::warn!("hook: audio output mode not watched: {e}"),
     }
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; a read of its code.
@@ -355,6 +567,55 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
+    }
+}
+
+#[cfg(test)]
+mod audio_output_tests {
+    use super::{output_state, parse_audio_output_return};
+    use simone_game::hooks::OutputState;
+
+    #[test]
+    fn the_output_return_is_on_unless_an_off_word_is_given() {
+        assert!(parse_audio_output_return(None));
+        assert!(parse_audio_output_return(Some("")));
+        assert!(parse_audio_output_return(Some("1")));
+        assert!(parse_audio_output_return(Some("on")));
+        for off in ["0", "off", "OFF", " false ", "no"] {
+            assert!(!parse_audio_output_return(Some(off)), "{off:?}");
+        }
+    }
+
+    /// The state is read from the engine's bytes at the table's offsets,
+    /// with the low bit of the two recovery bytes as the title tests it.
+    #[test]
+    fn the_output_state_is_read_from_the_engines_bytes() {
+        let table = simone_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.audio_output_return)
+            .expect("the build's entry");
+        let mut engine = vec![0u8; table.endpoints + 4];
+        let state = |engine: &[u8]| output_state(&table, engine.as_ptr() as usize).expect("readable");
+        assert_eq!(state(&engine), OutputState { no_output: false, endpoints: 0, recovering: false, recovered: false });
+        engine[table.mode] = 1;
+        engine[table.recovered] = 1;
+        engine[table.endpoints..].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(state(&engine), OutputState { no_output: true, endpoints: 2, recovering: false, recovered: true });
+        assert!(state(&engine).stuck());
+        engine[table.recovering] = 1;
+        engine[table.recovered] = 2;
+        assert_eq!(state(&engine), OutputState { no_output: true, endpoints: 2, recovering: true, recovered: false });
+        // The setup flag request does not change the state that is read.
+        engine[table.change_pending] = 1;
+        assert!(!state(&engine).stuck());
+    }
+
+    /// Before the first loss no engine is known: no state, and no read.
+    #[test]
+    fn no_output_state_comes_from_an_engine_that_is_not_known() {
+        let table = simone_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.audio_output_return)
+            .expect("the build's entry");
+        assert_eq!(output_state(&table, 0), None);
     }
 }
 
@@ -1059,8 +1320,8 @@ static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std
 /// In place of the title's call of a render phase: the same call, with the
 /// phase named to the layer for as long as it records
 /// (`simone_hle::cardzones::title_records`, in a build that is a profiler's
-/// client), a zone on this thread, and with `SIMONE_CARD_TIMES` the run timed
-/// (`simone_hle::cardzones::phase`).
+/// client, or with `SIMONE_GPU_PASSES`), a zone on this thread, and with
+/// `SIMONE_CARD_TIMES` the run timed (`simone_hle::cardzones::phase`).
 extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
@@ -1070,25 +1331,30 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let _zone = simone_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     // (Without the profiler the card's marks are not grouped by phase, as
     // before: the sums of the card's time stay as they were.)
-    let before = if simone_tracy::ON { simone_hle::cardzones::title_records(names.map(|n| n.0)) } else { None };
+    let named = simone_tracy::ON || simone_hle::cardzones::passes();
+    let before = if named { simone_hle::cardzones::title_records(names.map(|n| n.0)) } else { None };
     let _timed = simone_hle::cardzones::phase(id, names.map_or("a phase", |n| n.0));
     let result = original(phase);
     drop(_timed);
-    if simone_tracy::ON {
+    if named {
         simone_hle::cardzones::title_records(before);
     }
     result
 }
 
-/// In a build that is a profiler's client, or with `SIMONE_CARD_TIMES` or
-/// `SIMONE_SAMPLE`:
+/// In a build that is a profiler's client, or with `SIMONE_CARD_TIMES`,
+/// `SIMONE_GPU_PASSES` or `SIMONE_SAMPLE`:
 /// detours the title's call of a render phase in the image at `base`, if it
 /// is a build we have it for, so the zones of the card's time are grouped by
 /// the phase whose work they are, and the runs of each phase are timed. Call
 /// before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
     simone_hle::cardzones::sample_title_image(base);
-    if !simone_tracy::ON && !simone_hle::cardzones::times() && !simone_hle::cardzones::sampling() {
+    if !simone_tracy::ON
+        && !simone_hle::cardzones::times()
+        && !simone_hle::cardzones::passes()
+        && !simone_hle::cardzones::sampling()
+    {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -1769,6 +2035,8 @@ fn camera() -> Option<simone_hle::dlssfg::Camera> {
         let record = base + v.table + index as usize * v.record;
         let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
         let [near, far, fov_degrees, aspect] = ((record + v.perspective) as *const [f32; 4]).read_volatile();
+        // (The frame trace, `SIMONE_FRAME_TRACE`: where the camera is.)
+        simone_gpu::frametrace::camera(&matrix);
         Some(simone_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect })
     }
 }

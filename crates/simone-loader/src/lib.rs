@@ -28,6 +28,7 @@ mod hooks;
 pub mod prepare;
 mod after;
 pub mod callhook;
+mod peek;
 mod relocate;
 mod replay;
 pub mod resolve;
@@ -44,6 +45,7 @@ pub use crash::{
 };
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
+pub use peek::{peek, poke};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};

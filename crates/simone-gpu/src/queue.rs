@@ -1128,9 +1128,26 @@ extern "system" fn present(
             // lists `count` resources.
             .filter_map(|i| unsafe {
                 let plane = &*plane_parameters.add(i);
-                (plane.count > 0 && !plane.resources.is_null())
+                let copy = (plane.count > 0 && !plane.resources.is_null())
                     .then(|| crate::resource::host_copy(*plane.resources))
-                    .flatten()
+                    .flatten();
+                if copy.is_none() && plane.count > 0 && !plane.resources.is_null() {
+                    // A plane the title presents and the host has no texture for is not shown
+                    // (the interface, where the title presents it apart): said, not every time.
+                    static DROPPED: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let n = DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::warn!(
+                            plane = i,
+                            frame,
+                            times = n,
+                            "present: a later plane of the title has no host texture and is not \
+                             shown (said at 1, 2, 4, ... times)"
+                        );
+                    }
+                }
+                copy
             })
             .collect();
         let reflex = crate::reflex::present_begin();

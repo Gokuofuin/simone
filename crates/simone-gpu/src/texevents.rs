@@ -494,7 +494,9 @@ static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
 pub(crate) enum Maker {
-    /// The texture thread, before it reads the levels' bytes.
+    /// The texture thread, before it reads the levels' bytes; for a mip
+    /// handle's texture, the thread that detiled its read
+    /// (`crate::mips`, `SIMONE_MIP_TEXTURE_EARLY`).
     Thread = 0,
     /// A drain: its upload, or the read the texture thread had not
     /// reached.
@@ -575,6 +577,11 @@ impl Hosted {
         self.made
             .get_or_init(|| {
                 let _zone = simone_tracy::zone!("texture events: a host texture for the placement");
+                // (The frame trace: the textures the submitting thread makes.)
+                let _traced = matches!(by, Maker::Drain).then(|| {
+                    crate::frametrace::add(crate::frametrace::Count::TexturesMadeByDrain, 1);
+                    crate::frametrace::timed(crate::frametrace::Count::TexturesMadeUs)
+                });
                 let host = crate::host::host()?;
                 let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
                     NOT_MADE.fetch_add(1, Relaxed);

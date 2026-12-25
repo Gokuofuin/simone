@@ -263,7 +263,43 @@ const ALL: [Place; PLACES] = [
 ];
 
 /// How many places there are (`FrameWait` is the last).
-const PLACES: usize = Place::FrameWait as usize + 1;
+pub(crate) const PLACES: usize = Place::FrameWait as usize + 1;
+
+/// A place in one word, for the frame trace's line (`crate::frametrace`),
+/// in the order of the enum.
+pub(crate) const SHORT: [&str; PLACES] = [
+    "lock",
+    "plan",
+    "blocked",
+    "sweep",
+    "begin",
+    "earlycopies",
+    "askonce",
+    "stale",
+    "steps",
+    "preludes",
+    "flush",
+    "snapshots",
+    "pieces",
+    "textures",
+    "small",
+    "cardbefore",
+    "touch",
+    "execute",
+    "after",
+    "sync",
+    "queue",
+    "join",
+    "linelock",
+    "inair",
+    "most",
+    "land",
+    "release",
+    "present",
+    "signal",
+    "wait",
+    "framewait",
+];
 
 /// A place in plain words, for the `SIMONE_CARD_TIMES` line.
 fn label(place: Place) -> &'static str {
@@ -302,7 +338,8 @@ fn label(place: Place) -> &'static str {
     }
 }
 
-/// The CPU clock of the stages (`SIMONE_CARD_TIMES`). Each thread is in one
+/// The CPU clock of the stages (`SIMONE_CARD_TIMES`, and the frame trace,
+/// which takes each stage's time for its frame). Each thread is in one
 /// stage at a time: the stage of the last [`to`] or [`enter`]. A place
 /// entered inside a stage pauses it, so a stage's time is its own.
 mod clock {
@@ -320,17 +357,24 @@ mod clock {
         static NOW: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
     }
 
+    /// Whether the stages are timed.
+    fn on() -> bool {
+        crate::cardzones::times() || crate::frametrace::on()
+    }
+
     /// The time of `stage` up to `now` goes to its place.
     fn charge(stage: Option<(usize, Instant)>, now: Instant) {
         if let Some((place, since)) = stage {
-            NANOS[place].fetch_add(now.saturating_duration_since(since).as_nanos() as u64, Relaxed);
+            let nanos = now.saturating_duration_since(since).as_nanos() as u64;
+            NANOS[place].fetch_add(nanos, Relaxed);
+            crate::frametrace::stage(place, nanos);
         }
     }
 
     /// A place begins inside the stage this thread is in, which waits:
     /// that stage's place (inside `Some`), or `None` with the clock off.
     pub(super) fn enter(place: Place) -> Option<Option<usize>> {
-        if !crate::cardzones::times() {
+        if !on() {
             return None;
         }
         let now = Instant::now();
@@ -343,7 +387,7 @@ mod clock {
 
     /// The next stage of the place this thread is in.
     pub(super) fn to(place: Place) {
-        if !crate::cardzones::times() {
+        if !on() {
             return;
         }
         let now = Instant::now();

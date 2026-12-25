@@ -117,6 +117,9 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Missing Voices / Audio During Phone Calls:**
   - **Fixed in builds from 5 December 2026 or newer** — ported full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate conversion (`xapu.dll`) along with XMA2 overlap-buffer carry/resume (`acphal.dll` / `simone-formats`). Replace `Simone\bin\simone.exe` with the latest release.
   - *(Note: if the caller icon or subtitles shimmer/flicker while FSR Frame Generation is enabled, try toggling **Frame Generation: Off** in `F10`.)*
+- **All Sound Stops in the Middle of a Session and Does Not Come Back:**
+  - Windows lost its last playback device for a moment (for example, a display with sound that the graphics card finds again, or a wireless speaker that disconnects). The game then stayed silent until a restart.
+  - **Fixed in builds that have `SIMONE_AUDIO_OUTPUT_RETURN`:** the sound comes back when Windows has a playback device again. The log has the lines `audio: Windows has no playback device that the title can use` and `audio: the title has an output again`. If the sound does not come back, restart the game and send the log.
 - **Windows Defender Flagging `simone.exe` / `simone.zip`:**
   - False positive: `simone.exe` is an unsigned Rust compatibility layer that maps and patches an Xbox PE executable in memory, which triggers generic heuristic detections. Full GPL-3.0 source is in this repository if you prefer to audit and run `cargo build --release -p simone` yourself.
 - **GTX 10-Series (Pascal, e.g., GTX 1080 Ti) / Older GPUs Without DXR or Mesh Shaders:**

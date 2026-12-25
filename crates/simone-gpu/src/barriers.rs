@@ -1048,9 +1048,20 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
-        }
+        // The twins' copies, those of one direction together (`HostList::twins`).
+        let twins = |colour: bool| {
+            if read.twins.is_empty() {
+                return;
+            }
+            let items: Vec<_> = read
+                .twins
+                .iter()
+                .filter(|t| t.0 == colour)
+                .map(|(_, at, twin, sub)| (&read.copies[*at], twin, *sub))
+                .collect();
+            list.twins(&items, colour);
+        };
+        twins(false);
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
@@ -1058,9 +1069,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
-            list.twin_in(&read.copies[*at], twin, *sub);
-        }
+        twins(true);
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
         read.copies.clear();

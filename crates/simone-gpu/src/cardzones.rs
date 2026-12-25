@@ -113,8 +113,19 @@ pub fn times() -> bool {
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
+    simone_tracy::ON || times() || crate::gpupasses::on()
+}
+
+/// Whether the marks of the profiler's zones and of the sums by what ran
+/// are taken. With only `SIMONE_GPU_PASSES` the marks are the passes'
+/// ([`pass`]).
+#[inline(always)]
+fn fine() -> bool {
     simone_tracy::ON || times()
 }
+
+/// Whether the card's time is taken by pass (`SIMONE_GPU_PASSES`).
+pub use crate::gpupasses::on as passes;
 
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
@@ -125,7 +136,13 @@ pub(crate) fn draws_by_pipeline() -> bool {
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if times() {
+        4095
+    } else if crate::gpupasses::on() {
+        crate::gpupasses::marks_per_list()
+    } else {
+        255
+    }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -139,6 +156,9 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
+    if crate::gpupasses::on() {
+        crate::gpupasses::frame();
+    }
     if times() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
         crate::phasetimes::frame();
@@ -204,9 +224,19 @@ struct Stamps {
 }
 
 /// A place in a list where its work became another kind.
-struct Mark {
+pub(crate) struct Mark {
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    /// With `SIMONE_GPU_PASSES`, a mark that begins a pass says what it is;
+    /// a mark inside a pass (the sums by what ran) has none.
+    pub(crate) pass: Option<Box<crate::gpupasses::PassInfo>>,
+}
+
+#[cfg(test)]
+impl Mark {
+    pub(crate) fn for_test(pass: crate::gpupasses::PassInfo) -> Mark {
+        Mark { scope: None, name: Cow::Borrowed("test"), pass: Some(Box::new(pass)) }
+    }
 }
 
 #[derive(Default)]
@@ -223,6 +253,10 @@ struct Marks {
     /// The close measured its read-back ([`PROBE_EVERY`]): one more
     /// timestamp is behind those, taken after a read-back.
     probed: bool,
+    /// The mark that began the open pass (`SIMONE_GPU_PASSES`).
+    open: Option<usize>,
+    /// Marks not taken since the reset because the heap was full.
+    over: usize,
 }
 
 // SAFETY: the pointer is into a mapped buffer the struct owns.
@@ -233,6 +267,8 @@ unsafe impl Send for Marks {}
 pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
+    /// What the open pass is (`SIMONE_GPU_PASSES`; 0: none since the reset).
+    pass_key: AtomicU64,
     marks: Mutex<Marks>,
 }
 
@@ -247,9 +283,15 @@ impl OnList {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        self.pass_key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
-        (m.on, m.closed, m.probed) = (false, 0, false);
+        (m.on, m.closed, m.probed, m.open, m.over) = (false, 0, false, None, 0);
+        // A heap smaller than the lists now want is made again at the next
+        // mark: its list ran (the reset is after the landing).
+        if crate::gpupasses::on() && m.stamps.as_ref().is_some_and(|s| s.count > 3 && (s.count as usize) < limit() + 2) {
+            m.stamps = None;
+        }
     }
 }
 
@@ -294,20 +336,57 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    if !on() {
+    if !fine() {
         return;
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+        marked(&list.list, &list.zones, key, scope, name(), None);
     }
 }
 
 /// [`mark`] for work of the layer's own, by its name.
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {
+    if crate::gpupasses::on() {
+        crate::gpupasses::own(list, name);
+    }
     mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
+}
+
+/// With `SIMONE_GPU_PASSES`, before work of the pass `key` is recorded into
+/// `list`: a mark that begins the pass, made by `make` (its name and what it
+/// is), if the open pass has another key. Then `note` counts the call in
+/// the open pass.
+pub(crate) fn pass(
+    list: &HostList,
+    key: u64,
+    make: impl FnOnce() -> (Cow<'static, str>, crate::gpupasses::PassInfo),
+    note: impl FnOnce(&mut crate::gpupasses::PassInfo),
+) {
+    let zones = &list.zones;
+    let mut m = zones.marks();
+    if zones.pass_key.load(Ordering::Relaxed) != key {
+        zones.pass_key.store(key, Ordering::Relaxed);
+        let (name, info) = make();
+        marked_in(&list.list, &mut m, SCOPE.get(), name, Some(Box::new(info)));
+    }
+    if let Some(i) = m.open
+        && let Some(info) = m.marks.get_mut(i).and_then(|k| k.pass.as_mut())
+    {
+        note(info);
+    }
+}
+
+/// `note` on the pass that is open in `list` (`SIMONE_GPU_PASSES`), if any.
+pub(crate) fn open_pass(list: &HostList, note: impl FnOnce(&mut crate::gpupasses::PassInfo)) {
+    let mut m = list.zones.marks();
+    if let Some(i) = m.open
+        && let Some(info) = m.marks.get_mut(i).and_then(|k| k.pass.as_mut())
+    {
+        note(info);
+    }
 }
 
 /// A mark of `zones`, the marks of `list`, open.
@@ -317,11 +396,23 @@ fn marked(
     key: u64,
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    pass: Option<Box<crate::gpupasses::PassInfo>>,
 ) {
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
+    marked_in(list, &mut m, scope, name, pass);
+}
+
+/// [`marked`], with the list's marks locked.
+fn marked_in(
+    list: &ID3D12GraphicsCommandList,
+    m: &mut Marks,
+    scope: Option<&'static str>,
+    name: Cow<'static, str>,
+    pass: Option<Box<crate::gpupasses::PassInfo>>,
+) {
     if m.marks.is_empty() {
-        m.on = times() || simone_tracy::connected();
+        m.on = times() || simone_tracy::connected() || crate::gpupasses::on();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
@@ -330,16 +421,30 @@ fn marked(
     if !m.on {
         return;
     }
-    if m.marks.len() == limit() {
+    // The heap's own size, which may be older than the limit.
+    let room = m.stamps.as_ref().map_or(0, |s| s.count as usize - 2);
+    if m.marks.len() >= room {
         FULL.fetch_add(1, Ordering::Relaxed);
+        m.over += 1;
+        if crate::gpupasses::on() {
+            crate::gpupasses::dropped(m.marks.len() + m.over);
+        }
         return;
     }
+    // With passes, a list's first mark begins a pass whatever made it.
+    let pass = match pass {
+        None if m.marks.is_empty() && crate::gpupasses::on() => Some(Box::new(crate::gpupasses::PassInfo::lead())),
+        other => other,
+    };
     let at = m.marks.len() as u32;
     if let Some(stamps) = &m.stamps {
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name });
+    if pass.is_some() {
+        m.open = Some(m.marks.len());
+    }
+    m.marks.push(Mark { scope, name, pass });
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -426,7 +531,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || simone_tracy::connected()) {
+    if !on() || !(times() || simone_tracy::connected() || crate::gpupasses::on()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -445,7 +550,8 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     layer.zones.reset();
     (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
+    let pass = crate::gpupasses::on().then(|| Box::new(crate::gpupasses::PassInfo::own(name)));
+    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name), pass);
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
@@ -663,6 +769,9 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    if crate::gpupasses::on() {
+        crate::gpupasses::landed(queue, &m.marks, t);
+    }
     if times() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
@@ -1032,6 +1141,17 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
         };
         Box::leak(text.into_boxed_str())
     }))
+}
+
+/// The name of the program of a pipeline's last stage (the pixel program
+/// where there is one) as [`pipeline`] names it.
+pub(crate) fn last_program(p: &crate::pipeline::host::HostPipeline) -> &'static str {
+    let name: &'static str = match pipeline(p) {
+        Cow::Borrowed(name) => name,
+        Cow::Owned(name) => Box::leak(name.into_boxed_str()),
+    };
+    let last = name.rsplit(" + ").next().unwrap_or(name);
+    last.strip_prefix(DRAWS).unwrap_or(last)
 }
 
 /// A program's name in a mark: the name the names file gives its hash

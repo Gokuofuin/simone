@@ -545,6 +545,7 @@ pub(crate) fn take() -> Vec<Op> {
     if !ops.is_empty() {
         MINUTE.add(M_OPS, ops.len() as u64);
         MINUTE.most(M_OPS_MOST, ops.len() as u64);
+        crate::frametrace::add(crate::frametrace::Count::MipsOps, ops.len() as u64);
     }
     ops
 }
@@ -737,6 +738,8 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     add(READ_BYTES, len);
     MINUTE.add(M_READS, 1);
     MINUTE.add(M_READ_BYTES, len);
+    crate::frametrace::add(crate::frametrace::Count::LevelReads, 1);
+    crate::frametrace::add(crate::frametrace::Count::LevelReadBytes, len);
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -1091,6 +1094,12 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            // The texture its upload goes into, here on the worker and
+            // with no lock held, where the drain would make it on the
+            // submitting thread ([`early`]).
+            if d.upload.is_some() {
+                make_early(&hosted);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -1381,6 +1390,7 @@ fn detile(
                 u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth);
             add(count, piece);
             MINUTE.add(M_UPLOAD_BYTES, piece);
+            crate::frametrace::add(crate::frametrace::Count::UploadBytes, piece);
             let mut f = f;
             f.Offset += at;
             copies.push((sub, f));
@@ -1787,6 +1797,81 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
 }
+
+/// Without `SIMONE_MIP_TEXTURE_EARLY`: on.
+const EARLY: bool = true;
+
+/// `SIMONE_MIP_TEXTURE_EARLY=0|1` (read once): where a mip handle's host
+/// texture is made if no slot needed it before its first upload. On: by the
+/// thread that detiles the read which brings the upload (a storage worker
+/// in [`landed`], the title's own thread for a texture it loads whole),
+/// before the upload is queued. Off: by the drain that sends the upload
+/// (`Host::mips_send`), on the submitting thread, as before. In a fast
+/// drive the title asks for tens of level sets in one frame, and the drain
+/// then made them all in one submission (measured in 18 s of a drive:
+/// 5,809 textures in 341 ms, up to 15 ms in one frame; with this on, 78
+/// textures in 4 ms): the frame waited for them. The texture is the same one
+/// either way: whoever asks first makes it
+/// (`crate::texevents::Hosted::texture`), and a slot could make it before
+/// the drain already.
+fn early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("SIMONE_MIP_TEXTURE_EARLY").ok();
+        let on = match parse_early(value.as_deref()) {
+            Ok(asked) => asked.unwrap_or(EARLY),
+            Err(value) => {
+                tracing::warn!(value, "SIMONE_MIP_TEXTURE_EARLY: not 0 or 1; the default is used");
+                EARLY
+            }
+        };
+        tracing::info!(
+            on,
+            "mip levels: the host texture of a read is made where the read is detiled, not on the submitting thread \
+             (SIMONE_MIP_TEXTURE_EARLY=0|1)"
+        );
+        on
+    })
+}
+
+/// What `SIMONE_MIP_TEXTURE_EARLY` asks for: nothing (not set or empty), on
+/// or off; `Err` with the value for anything else.
+fn parse_early(value: Option<&str>) -> Result<Option<bool>, String> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some("1" | "on") => Ok(Some(true)),
+        Some("0" | "off") => Ok(Some(false)),
+        Some(other) => Err(other.to_string()),
+    }
+}
+
+/// Makes `hosted`'s texture now if nothing needed it yet ([`early`]).
+/// Called with no lock of this module held.
+fn make_early(hosted: &Hosted) {
+    if early() {
+        let _zone = simone_tracy::zone!("mips: a host texture ahead of the drain");
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
+    }
+}
+
+#[cfg(test)]
+mod early_tests {
+    use super::parse_early;
+
+    #[test]
+    fn the_early_switch_names_on_or_off_or_nothing_or_is_refused() {
+        assert_eq!(parse_early(None), Ok(None));
+        assert_eq!(parse_early(Some("")), Ok(None));
+        assert_eq!(parse_early(Some("  ")), Ok(None));
+        assert_eq!(parse_early(Some("1")), Ok(Some(true)));
+        assert_eq!(parse_early(Some(" on ")), Ok(Some(true)));
+        assert_eq!(parse_early(Some("0")), Ok(Some(false)));
+        assert_eq!(parse_early(Some("off")), Ok(Some(false)));
+        assert_eq!(parse_early(Some("2")), Err("2".to_string()));
+        assert_eq!(parse_early(Some("yes")), Err("yes".to_string()));
+    }
+}
+
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
@@ -1976,6 +2061,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                         l.size, layout.size
                     )
                 });
+            }
+            // (On the title's thread that loads it, not at the drain:
+            // [`early`].)
+            if d.upload.is_some() {
+                make_early(hosted);
             }
             if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
                 && let Some(loading) = record.loaded.as_mut()
@@ -2705,6 +2795,7 @@ pub(crate) fn send_took(elapsed: std::time::Duration) {
     MINUTE.add(M_SEND_NS, ns);
     MINUTE.most(M_SEND_MOST_NS, ns);
     MINUTE.add(M_SENDS, 1);
+    crate::frametrace::add(crate::frametrace::Count::MipsSendUs, ns / 1000);
 }
 
 /// `Host::texture_drain` took `elapsed` on the submitting thread, with
@@ -2715,6 +2806,8 @@ pub(crate) fn drain_took(elapsed: std::time::Duration, uploads: usize) {
     MINUTE.most(M_DRAIN_MOST_NS, ns);
     MINUTE.add(M_DRAINS, 1);
     MINUTE.add(M_DRAIN_UPLOADS, uploads as u64);
+    crate::frametrace::add(crate::frametrace::Count::DrainUs, ns / 1000);
+    crate::frametrace::add(crate::frametrace::Count::DrainUploads, uploads as u64);
 }
 
 /// The minute line's text, from the sums `s` and the kept textures' bytes.

@@ -80,23 +80,23 @@ Frame generation doubles the frames that you see. It does not make the game reac
 
 ### Lower the load on your PC
 
-These switches lower the processor load and make the frame times more even. They do not raise the frame rate. Set them in `bin\launch.ps1`, as `docs/environment-variables.md` tells. That document has the full text for each switch.
+These settings lower the processor load and make the frame times more even. They do not raise the frame rate. Set them in `options.ini` in the package folder. Without the package, set the switches. `docs/environment-variables.md` has the full text for each switch.
 
-| Switch | Example | What it does |
-|---|---|---|
-| `SIMONE_FRAME_CAP` | `20` | A frame cap of simone (15 to 60). The processor and the card rest between frames. With 2x frame generation you see two times this number. |
-| `SIMONE_EVEN_PACING` | `1` | Even frame times at the cap. Use it together with `SIMONE_FRAME_CAP`. |
-| `SIMONE_CPU_RESERVE` | `1` | Leaves this many processor cores to Windows and other programs. |
-| `SIMONE_KEEP_RESIDENT` | on by default | Keeps the memory of the game in RAM when its window loses the focus. `0` turns it off. |
-| `SIMONE_LOD_SCALE` | `0.5` | Distance scale of object detail (0.25 to 4). Below 1, detail shows later at a distance. |
-| `SIMONE_PED_DENSITY` | `0.25` | People that the game puts in the world by itself (0 to 1). |
-| `SIMONE_VEHICLE_DENSITY` | `0.25` | Vehicles that the game puts in the world by itself (0 to 1). |
+| Key in `options.ini` | Example | Switch | What it does |
+|---|---|---|---|
+| `frame_cap` | `20` | `SIMONE_FRAME_CAP`, `SIMONE_EVEN_PACING` | A frame cap of simone (15 to 60) with even frame times. The processor and the card rest between frames. With 2x frame generation you see two times this number. |
+| `cpu_reserve` | `1` | `SIMONE_CPU_RESERVE` | Leaves this many processor cores to Windows and other programs. |
+| `keep_resident` | `on` (default) | `SIMONE_KEEP_RESIDENT` | Keeps the memory of the game in RAM when its window loses the focus. |
+| `lod_scale` | `0.5` | `SIMONE_LOD_SCALE` | Distance scale of object detail. Below 1, detail shows later at a distance. |
+| `ped_density` | `0.25` | `SIMONE_PED_DENSITY` | People that the game puts in the world by itself (0 to 1). |
+| `vehicle_density` | `0.25` | `SIMONE_VEHICLE_DENSITY` | Vehicles that the game puts in the world by itself (0 to 1). |
+| `stream_adapt` | `on` (default) | `SIMONE_STREAM_BUDGET_ADAPT` | The stream memory for 8 GB cards grows while the card has room. Fewer textures arrive late. |
 
-On a 6-core processor at a cap of 20, the last three switches with the example values lowered the load from about 7.8 to about 6.2 processor cores. They did not lower the load of the graphics card. If a mission needs people or traffic and they are missing, set the two densities to `1`.
+On a 6-core processor at a cap of 20, `lod_scale` and the two densities with the example values lowered the load from about 7.8 to about 6.2 processor cores. They did not lower the load of the graphics card. If a mission needs people or traffic and they are missing, set the two densities to `1`.
 
 These changes work without a setting, and each has an off switch in `docs/environment-variables.md`:
 
-- The stream memory for 8 GB cards grows while the card has room (`SIMONE_STREAM_BUDGET_ADAPT`). Fewer textures arrive late.
+- The replay threads and the audio decoder run at a higher priority, so a drive has fewer long frames (`SIMONE_REPLAY_PRIORITY`, `SIMONE_XMA_PRIORITY`).
 - The audio decode runs on threads of simone (`SIMONE_AUDIO_DECODE_THREAD`).
 - The priorities of the game threads have a cap on processors with 12 threads or fewer (`SIMONE_TITLE_PRIORITY_CAP`).
 - The file reads use fewer workers and inflate whole buffers (`SIMONE_DSTORAGE_WORKERS`, `SIMONE_DSTORAGE_INFLATE`).

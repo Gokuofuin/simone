@@ -1126,7 +1126,13 @@ impl Presenting {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return None };
+        let Ok(back) = back else {
+            crate::cardmem::said_some(
+                &crate::cardmem::NO_BACK_BUFFER,
+                "frame generation: the swap chain gave no back buffer; the picture is not shown",
+            );
+            return None;
+        };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size

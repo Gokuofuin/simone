@@ -138,16 +138,20 @@ pub(crate) fn call(what: Call) -> Timed {
         Call::Present => crate::cpusample::note_thread(crate::cpusample::KIND_PRESENT),
         _ => {}
     }
-    if !crate::cardzones::times() || INSIDE.replace(true) {
+    // (The frame trace, `SIMONE_FRAME_TRACE`, takes the same times by frame.)
+    let times = crate::cardzones::times();
+    if !(times || crate::frametrace::on()) || INSIDE.replace(true) {
         return Timed(None);
     }
-    match what {
-        Call::Present => PRESENT_AT.store(now(), Relaxed),
-        Call::Execute => {
-            happened(Then::Execute);
-            crate::phasetimes::execute();
+    if times {
+        match what {
+            Call::Present => PRESENT_AT.store(now(), Relaxed),
+            Call::Execute => {
+                happened(Then::Execute);
+                crate::phasetimes::execute();
+            }
+            _ => {}
         }
-        _ => {}
     }
     Timed(Some((what, Instant::now())))
 }
@@ -157,6 +161,10 @@ impl Drop for Timed {
         let Some((what, since)) = self.0 else { return };
         INSIDE.set(false);
         let us = since.elapsed().as_micros() as u64;
+        crate::frametrace::call(what, us);
+        if !crate::cardzones::times() {
+            return;
+        }
         let sum = &IN[what as usize];
         sum[0].fetch_add(1, Relaxed);
         sum[1].fetch_add(us, Relaxed);
@@ -166,6 +174,7 @@ impl Drop for Timed {
 
 /// A wait for a frame event slept `us` microseconds.
 pub(crate) fn slept(us: u64) {
+    crate::frametrace::add(crate::frametrace::Count::SleptUs, us);
     if us > 0 && crate::cardzones::times() {
         SLEPT[0].fetch_add(1, Relaxed);
         SLEPT[1].fetch_add(us, Relaxed);
@@ -268,7 +277,14 @@ thread_local! {
 /// its image; 0: from below it), and `sleep` makes the call.
 pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
     if !crate::cardzones::times() {
-        return sleep();
+        if !crate::frametrace::on() {
+            return sleep();
+        }
+        let began = Instant::now();
+        sleep();
+        crate::frametrace::add(crate::frametrace::Count::TitleSleeps, 1);
+        crate::frametrace::add(crate::frametrace::Count::TitleSleepUs, began.elapsed().as_micros() as u64);
+        return;
     }
     let key = at + 1;
     let sums = place(key);

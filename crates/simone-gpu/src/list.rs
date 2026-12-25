@@ -19,6 +19,7 @@ use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
 mod deferred;
+pub use deferred::pool_above_normal as replay_pool_above_normal;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -1453,6 +1454,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
+        crate::gpupasses::other(list, crate::gpupasses::Kind::Copies);
         // SAFETY: an open list and live textures.
         unsafe { list.list.CopyResource(to, from) };
     } else if let (Some((to, a)), Some((from, b))) = (
@@ -1609,6 +1611,7 @@ extern "system" fn copy_texture_region(
         }
     }
     const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    crate::gpupasses::other(list, crate::gpupasses::Kind::Copies);
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
@@ -1886,6 +1889,7 @@ extern "system" fn resolve(
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
+        crate::gpupasses::other(list, crate::gpupasses::Kind::Resolves);
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
@@ -1977,6 +1981,7 @@ fn clear_rtv_with(
     crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
     const RENDER_TARGET: u32 = 0x4;
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
+    crate::gpupasses::other(list, crate::gpupasses::Kind::Clears);
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
@@ -2043,6 +2048,7 @@ fn clear_dsv_with(
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
+    crate::gpupasses::other(list, crate::gpupasses::Kind::Clears);
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list

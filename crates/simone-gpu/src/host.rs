@@ -11260,27 +11260,45 @@ impl HostList {
     /// state where that holds the use. [`HostList::own_back`] brings it
     /// back before the list closes, so every list finds it resting.
     fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
-        let Some(rest) = copy.rest() else { return };
-        let wanted = legal_for(copy.flags(), wanted);
-        let to = if wanted & !rest == 0 { rest } else { wanted };
-        let from = {
+        self.own_use_all(&[copy], wanted);
+    }
+
+    /// [`HostList::own_use`] of several textures for one use: their moves
+    /// in one `ResourceBarrier` call, in the order given (a texture named
+    /// twice moves once).
+    fn own_use_all(&self, copies: &[&std::sync::Arc<crate::resource::HostTexture>], wanted: u32) {
+        let mut barriers = Vec::new();
+        {
             let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
-            let at = away.iter().position(|(c, _)| std::sync::Arc::ptr_eq(c, copy));
-            let from = at.map_or(rest, |at| away[at].1);
-            match at {
-                _ if from == to => return,
-                Some(at) if to == rest => drop(away.swap_remove(at)),
-                Some(at) => away[at].1 = to,
-                None => {
-                    away.push((copy.clone(), to));
-                    self.has_away.store(true, Ordering::Relaxed);
+            for &copy in copies {
+                let Some(rest) = copy.rest() else { continue };
+                let at = away
+                    .iter()
+                    .position(|(c, _)| std::sync::Arc::ptr_eq(c, copy));
+                let held = at.map(|at| away[at].1);
+                let wanted = legal_for(copy.flags(), wanted);
+                let Some((from, to)) = own_move(rest, held, wanted) else {
+                    continue;
+                };
+                match at {
+                    Some(at) if to == rest => drop(away.swap_remove(at)),
+                    Some(at) => away[at].1 = to,
+                    None => {
+                        away.push((copy.clone(), to));
+                        self.has_away.store(true, Ordering::Relaxed);
+                    }
                 }
+                barriers.push(transition(
+                    &copy.texture,
+                    D3D12_RESOURCE_STATES(from as i32),
+                    D3D12_RESOURCE_STATES(to as i32),
+                ));
             }
-            from
-        };
-        let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
-        // SAFETY: an open list and a live texture.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        }
+        if !barriers.is_empty() {
+            // SAFETY: an open list and live textures.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+        }
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -11325,6 +11343,26 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
+        if !self.twin_taken(depth, twin, sub, colour) {
+            return false;
+        }
+        crate::cardzones::own(self, "layer: depth textures and their twins");
+        self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
+        record_twin_copy(&self.list, depth, twin, sub, colour);
+        self.own_use(&twin.colour, UNORDERED_ACCESS);
+        true
+    }
+
+    /// Whether [`HostList::twin_copy`] copies this range (its refusal, said
+    /// once and counted), and what the list notes of a copy it makes: it
+    /// holds the twin, and it writes the depth texture a twin goes into.
+    fn twin_taken(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        sub: [u32; 6],
+        colour: bool,
+    ) -> bool {
         if twin.through.is_some() && sub != crate::barriers::WHOLE {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
@@ -11343,11 +11381,67 @@ impl HostList {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
         }
-        crate::cardzones::own(self, "layer: depth textures and their twins");
-        self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
-        record_twin_copy(&self.list, depth, twin, sub, colour);
-        self.own_use(&twin.colour, UNORDERED_ACCESS);
         true
+    }
+
+    /// The twin copies of one barrier call of the title's, each as
+    /// [`HostList::twin_in`] (`colour`) or [`HostList::twin_out`] records
+    /// it, with the twins' moves together: every twin goes to its copy
+    /// state in one `ResourceBarrier` call, the copies follow in the
+    /// title's order, and one call brings the twins back. A call that
+    /// names the slices of a shadow map one by one, or eight maps, then
+    /// costs the card two moves and not two for each entry. The copies and
+    /// their order are the same, so the textures hold the same.
+    /// `SIMONE_TWIN_BATCH=0` records each entry by itself.
+    pub(crate) fn twins(
+        &self,
+        items: &[(
+            &std::sync::Arc<crate::resource::HostTexture>,
+            &std::sync::Arc<crate::resource::Twin>,
+            [u32; 6],
+        )],
+        colour: bool,
+    ) {
+        const UNORDERED_ACCESS: u32 = 0x8;
+        const COPY_DEST: u32 = 0x400;
+        const COPY_SOURCE: u32 = 0x800;
+        if items.len() < 2 || !twin_batch() {
+            for &(depth, twin, sub) in items {
+                if colour {
+                    self.twin_in(depth, twin, sub);
+                } else {
+                    self.twin_out(depth, twin, sub);
+                }
+            }
+            return;
+        }
+        let taken: Vec<_> = items
+            .iter()
+            .filter(|&&(depth, twin, sub)| self.twin_taken(depth, twin, sub, colour))
+            .collect();
+        if taken.is_empty() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::barriers::stats::{TWINS_IN, TWINS_OUT, add};
+            add(
+                if colour { TWINS_IN } else { TWINS_OUT },
+                taken.len() as u64,
+            );
+        }
+        let colours: Vec<_> = taken.iter().map(|&&(_, twin, _)| &twin.colour).collect();
+        crate::cardzones::own(self, "layer: depth textures and their twins");
+        self.own_use_all(&colours, if colour { COPY_DEST } else { COPY_SOURCE });
+        for &&(depth, twin, sub) in &taken {
+            record_twin_copy(&self.list, depth, twin, sub, colour);
+        }
+        self.own_use_all(&colours, UNORDERED_ACCESS);
+        if !colour {
+            for &&(depth, twin, _) in &taken {
+                self.plane_out(depth, twin);
+            }
+        }
     }
 
     /// Behind a barrier of the title's that takes the subresources `sub`
@@ -11379,13 +11473,23 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
-        const UNORDERED_ACCESS: u32 = 0x8;
-        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         if !self.twin_copy(depth, twin, sub, false) {
             return;
         }
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
+        self.plane_out(depth, twin);
+    }
+
+    /// The pass of [`HostList::twin_out`] for a depth plane's twin, behind
+    /// the copy of the other twin (nothing for a texture without one).
+    fn plane_out(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+    ) {
+        const UNORDERED_ACCESS: u32 = 0x8;
+        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let Some(plane) = &twin.plane else { return };
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
@@ -13724,6 +13828,7 @@ impl Meter {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            crate::frametrace::frame((now - before).as_micros() as u64);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "simone_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -14216,6 +14321,10 @@ impl Host {
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                crate::cardmem::said_some(
+                    &crate::cardmem::NO_BACK_BUFFER,
+                    "present: the swap chain gave no back buffer; the picture is not shown",
+                );
                 return None;
             };
             // Sent ahead ([`late`]) unless the frame is to be
@@ -14611,6 +14720,70 @@ pub(crate) const TEXTURE_READ: u32 = 0x20 | 0x40 | 0x80;
 /// [`TEXTURE_READ`] for one that reads it.
 pub(crate) fn use_class(state: u32) -> u32 {
     if state & WRITE_STATES != 0 { state } else { TEXTURE_READ }
+}
+
+/// The move of a texture of the layer's own for a use that needs legacy
+/// state `wanted` (`HostList::own_use`): from the state the list has it in
+/// (`held`; none is its resting state `rest`) to `wanted`, or to `rest`
+/// where that holds the use. None when the texture is there already.
+fn own_move(rest: u32, held: Option<u32>, wanted: u32) -> Option<(u32, u32)> {
+    let to = if wanted & !rest == 0 { rest } else { wanted };
+    let from = held.unwrap_or(rest);
+    (from != to).then_some((from, to))
+}
+
+/// Whether the twin copies of one barrier call of the title's are recorded
+/// together (`HostList::twins`): on unless `SIMONE_TWIN_BATCH` is `0` or
+/// `off`.
+fn twin_batch_of(value: Option<&str>) -> bool {
+    !value
+        .map(str::trim)
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+fn twin_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| twin_batch_of(std::env::var("SIMONE_TWIN_BATCH").ok().as_deref()))
+}
+
+#[cfg(test)]
+mod own_move_tests {
+    use super::*;
+
+    const REST: u32 = 0x8; // unordered access, a twin's resting state
+    const COPY_DEST: u32 = 0x400;
+    const COPY_SOURCE: u32 = 0x800;
+
+    #[test]
+    fn a_resting_texture_moves_only_for_a_use_its_rest_does_not_hold() {
+        assert_eq!(own_move(REST, None, REST), None);
+        assert_eq!(own_move(REST, None, COPY_SOURCE), Some((REST, COPY_SOURCE)));
+        // A resting state of several bits holds a use of one of them.
+        assert_eq!(own_move(REST | 0x80, None, 0x80), None);
+    }
+
+    #[test]
+    fn a_texture_away_moves_from_where_the_list_has_it() {
+        assert_eq!(own_move(REST, Some(COPY_SOURCE), COPY_SOURCE), None);
+        assert_eq!(
+            own_move(REST, Some(COPY_SOURCE), COPY_DEST),
+            Some((COPY_SOURCE, COPY_DEST))
+        );
+        assert_eq!(
+            own_move(REST, Some(COPY_SOURCE), REST),
+            Some((COPY_SOURCE, REST))
+        );
+    }
+
+    #[test]
+    fn the_twin_batch_is_on_unless_turned_off() {
+        assert!(twin_batch_of(None));
+        assert!(twin_batch_of(Some("1")));
+        assert!(twin_batch_of(Some("")));
+        assert!(!twin_batch_of(Some("0")));
+        assert!(!twin_batch_of(Some(" off ")));
+        assert!(!twin_batch_of(Some("OFF")));
+    }
 }
 
 /// `state` without the bits a host texture's flags `flags` forbid: the

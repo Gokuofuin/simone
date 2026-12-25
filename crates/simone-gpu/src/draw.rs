@@ -3184,6 +3184,30 @@ impl State {
         self.scratch.rtvs = rtvs;
     }
 
+    /// The bound targets as the text of a pass's signature
+    /// (`SIMONE_GPU_PASSES`): each target's size and format, the depth
+    /// texture's after them. Made when a pass begins.
+    fn pass_targets(&self) -> String {
+        let one = |resource: usize, view_format: i32| {
+            let texture = crate::resource::host_resource(resource as crate::object::This)?;
+            // SAFETY: a live host texture.
+            let desc = unsafe { texture.GetDesc() };
+            let format = if view_format != 0 { view_format } else { desc.Format.0 };
+            Some(crate::gpupasses::target_text(desc.Width, desc.Height, format))
+        };
+        let targets: Vec<String> = self
+            .target_views
+            .iter()
+            .filter_map(|record| one(record.resource as usize, record.desc().map_or(0, |d| d.Format.0)))
+            .collect();
+        let depth = if self.depth != 0 {
+            one(self.depth, self.depth_view.and_then(|r| r.depth_desc()).map_or(0, |d| d.Format.0))
+        } else {
+            None
+        };
+        crate::gpupasses::targets_text(&targets, depth)
+    }
+
     /// The bound targets for a zone's name (`crate::cardzones`): the size
     /// of the first one's texture (the depth texture's with none), and how
     /// many there are.
@@ -3645,6 +3669,9 @@ impl State {
         }
         {
             let _z = simone_tracy::zone_fine!("bind: cardzones mark");
+            if crate::gpupasses::on() {
+                crate::gpupasses::bind(list, p, compute, self.targets_key, || self.pass_targets());
+            }
             if compute || crate::cardzones::draws_by_pipeline() {
                 crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
             } else {
@@ -7805,6 +7832,9 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        if crate::gpupasses::on() {
+            crate::gpupasses::indirect(list, kind == DISPATCH);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {

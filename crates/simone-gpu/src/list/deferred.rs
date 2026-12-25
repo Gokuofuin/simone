@@ -264,6 +264,14 @@ fn pooled() -> bool {
     matches!(mode(), Mode::Worker | Mode::Chunks | Mode::Stream)
 }
 
+/// Whether a replay pool is asked for and its threads run above the normal
+/// priority (`SIMONE_REPLAY_PRIORITY`). The layer's XMA decoder thread then
+/// runs above them (`SIMONE_XMA_PRIORITY`), or it waits for a processor
+/// behind them.
+pub fn pool_above_normal() -> bool {
+    pooled() && crate::threadprio::above_normal()
+}
+
 /// Whether a list is cut while the title records ([`Mode::Stream`]).
 #[inline]
 fn streaming() -> bool {
@@ -1309,6 +1317,7 @@ fn pool() -> Option<&'static Pool> {
                 .stack_size(8 << 20)
                 .spawn(move || {
                     simone_tracy::thread_name(&name);
+                    crate::threadprio::replay_thread();
                     // For `SIMONE_SAMPLE`: what the pool threads spend time on.
                     crate::cpusample::note_thread(crate::cpusample::KIND_REPLAY);
                     loop {
@@ -1383,7 +1392,9 @@ fn note_list(draws: usize, chunks: usize) {
 /// The title's `ExecuteCommandLists` waited `since` for the lists it names
 /// (`super::settle_lists`).
 pub(super) fn note_ecl_wait(since: Instant) {
-    ECL_WAIT_NS.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+    let nanos = since.elapsed().as_nanos() as u64;
+    ECL_WAIT_NS.fetch_add(nanos, Relaxed);
+    crate::frametrace::add(crate::frametrace::Count::ReplayWaitUs, nanos / 1000);
 }
 
 /// The title closes list `this` in worker mode: its noted calls go to the
@@ -1686,7 +1697,10 @@ fn run_job(job: Job) {
     // SAFETY: the list is not released while a job of it is in flight
     // ([`drain`]).
     let list = unsafe { &*this.cast::<List>() };
+    // (`SIMONE_REPLAY_BOOST_SCOPE=list`: which list this pool thread works for.)
+    let _mark = crate::threadprio::job(at);
     let started = Instant::now();
+    let ticks = crate::frametrace::thread_ticks();
     if let Some(chunk) = &chunk {
         chunk.group.started.get_or_init(Instant::now);
     }
@@ -1714,6 +1728,18 @@ fn run_job(job: Job) {
     let took = started.elapsed().as_nanos() as u64;
     RUN_NS.fetch_add(took, Relaxed);
     MAX_JOB_NS.fetch_max(took, Relaxed);
+    crate::frametrace::add(crate::frametrace::Count::ReplayJobs, 1);
+    crate::frametrace::add(crate::frametrace::Count::ReplayRunUs, took / 1000);
+    crate::frametrace::most(crate::frametrace::Count::ReplayMostUs, took / 1000);
+    if crate::frametrace::on() {
+        use crate::frametrace::{Count, add, longest, thread_ticks, ticks_us};
+        // The job's processor time: less than `took` when the thread waited
+        // for a processor (or for a lock) in the job.
+        let cpu = ticks_us(thread_ticks().saturating_sub(ticks));
+        add(Count::ReplayCpuUs, cpu);
+        longest(Count::ReplayMostCpu, took / 1000, cpu);
+        longest(Count::ReplayMostCmds, took / 1000, to.saturating_sub(from) as u64);
+    }
     // The last job to let go of the stream clears it, before the count of
     // jobs in flight can reach 0.
     if let Some(stream) = Arc::into_inner(stream) {
@@ -1747,9 +1773,15 @@ fn finish(rec: &Recording) {
 /// Waits until the list's jobs are done, without spinning. A job nobody has
 /// started is made here instead.
 fn wait_flight(this: This, rec: &Recording) {
+    // (`SIMONE_REPLAY_BOOST`: from here, so that the jobs in flight on pool
+    // threads are boosted while this thread makes the queued ones.)
+    let _boost = (rec.state.load(Acquire) >= FLIGHT)
+        .then(|| crate::threadprio::frame_waits(this as usize));
     if let Some(pool) = pool() {
         while let Some(job) = pool.take_for(this as usize) {
             STOLEN.fetch_add(1, Relaxed);
+            let _timed = crate::frametrace::timed(crate::frametrace::Count::ReplayByWaiterUs);
+            crate::frametrace::add(crate::frametrace::Count::ReplayByWaiter, 1);
             run_job(job);
         }
     }

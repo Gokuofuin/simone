@@ -9,6 +9,60 @@ Shader recompile: yes. Every translated shader is built again after this change 
 minutes at the next start). The shader fixes below cause it. The CVV option under Added needs no shader recompile.
 
 ### Added
+- The XMA decoder of simone runs at the highest thread priority while the replay pool runs above
+  normal. The default priority of the decoder thread is above normal. With the entry below the
+  replay pool runs above normal too, and in a drive all usable processors are busy. The decoder
+  then waited for a processor behind the pool threads: in a measured drive minute it started 166
+  times more than 5 ms late (`xma_wake_late` in the log line "audio, last minute"). Now the
+  decoder runs at the highest priority in this case, and in a drive with the same keys it started
+  late 11 times. The mixer thread of the title stays above the decoder. A value of
+  `SIMONE_XMA_PRIORITY` applies in each case, and `SIMONE_XMA_PRIORITY=1` gives the old behaviour.
+  Without a replay pool, or with `SIMONE_REPLAY_PRIORITY=normal`, nothing changes. No shader
+  recompile follows from this change.
+- Long frames in a drive: the replay pool runs at the priority of the title's job threads. With
+  `SIMONE_DEFER_RECORD` the title's `ExecuteCommandLists` waits for the replay pool of simone. The
+  pool threads ran at the normal priority, below the title's job threads. In a drive all usable
+  processors are busy, and a pool thread then lost its processor in the middle of a job. The frame
+  trace showed this as the main part of the long frames of a drive: one `ExecuteCommandLists` call
+  waited for one pool job that ran for 17 to 23 ms and used a processor for 4 to 5 ms of that time.
+  Now the pool threads run above normal, as the title's job threads do. Two measured drives changed
+  between the two states each 2 seconds. With the new priority a pool job used a processor for
+  0.93 of the time that it ran (0.54 before), and `ExecuteCommandLists` waited 1.6 ms for the pool
+  in each frame (9.0 ms before). 1 of 566 frames was longer than 75 ms (17 of 597 before), and the
+  99th percentile of the frame time fell from 85.7 ms to 68.3 ms. The middle frame time and the
+  frame rate did not change. The XMA decoder of simone has the same priority as the pool, and its
+  late starts became more frequent in these drives (`xma_wake_late` in the log line "audio, last
+  minute"). The entry above moves the decoder above the pool for this reason.
+  `SIMONE_REPLAY_PRIORITY=normal` gives the old behaviour. `SIMONE_REPLAY_PRIORITY=highest` is
+  possible, but it puts the pool above the audio decoder threads and it gave no more. New
+  measurement switches, off by default: `SIMONE_REPLAY_BOOST`, `SIMONE_REPLAY_BOOST_SCOPE` and
+  `SIMONE_REPLAY_ALTERNATE` (`docs/environment-variables.md` describes them). The
+  `SIMONE_FRAME_TRACE` line has a new key `alt`. No shader recompile follows from this change.
+- Streamed textures in a fast drive: the thread that submits the frame makes fewer host textures.
+  When the title streams mip levels, simone makes a host texture for each set of levels. The thread
+  that submits the frame made this texture when it sent the upload, and the frame waited for that.
+  In a drive at speed the title asks for many sets at one time: 18 seconds of a measured drive made
+  5,809 textures on that thread in 341 ms, and one frame took 15 ms for them. Now the thread that
+  prepares the bytes of the read makes the texture (a DirectStorage worker, or the thread of the
+  title that loads a texture whole), before it queues the upload. In the same drive the submit
+  thread then made 78 textures in 4 ms. The texture and the upload are the same as before. The long
+  frames of a drive do not go away with this change, because their main part is a different wait.
+  `SIMONE_MIP_TEXTURE_EARLY=0` gives the old behaviour. No shader recompile follows from this
+  change.
+- New switch: `SIMONE_FRAME_TRACE=1` (or a least frame time in milliseconds, for example `75`). It is a
+  measurement tool and it is off by default. The log gets one line for each frame of the title (or for
+  each frame that is at least that long). The line gives the time between the two presents, the number of
+  busy processors, the page faults, the draw calls, and the time that the layer spent in each part of the
+  frame: the `ExecuteCommandLists` calls, the present, the wait for the frame event and the frame cap, the
+  wait of the render thread for the card, the mip uploads and the texture drain on the submitting thread,
+  the host textures made there, the level reads, the DirectStorage requests and the time that they waited
+  for a worker, the hand-outs of streamed memory, the work of the replay pool with its processor time,
+  and the position of the camera. The lines of five seconds give only averages, and one long frame does
+  not show in them. With this line a script can put each long frame beside the work that fell into it.
+  The draw count is the count of the draws that simone made on the host lists between the two presents.
+  With `SIMONE_DEFER_RECORD=stream` a long frame thus has draws of the next frame in its count.
+  `docs/environment-variables.md` lists the keys. Without the switch nothing changes. No shader recompile
+  follows from this change.
 - New switches for the world detail of the title: `SIMONE_LOD_SCALE=<0.25..4>`,
   `SIMONE_PED_DENSITY=<0..1>` and `SIMONE_VEHICLE_DENSITY=<0..1>`. They make the title do less world
   work in each frame. The frame rate is not the aim: the aim is a lower processor load at the frame cap.
@@ -177,6 +231,25 @@ minutes at the next start). The shader fixes below cause it. The CVV option unde
   release log had none of these figures, because their lines were DEBUG lines. The counters are atomics.
   The pager, the kept textures and the uploads work as before. No shader recompile follows from this
   change.
+- New switch: `SIMONE_SET=key=value;key=value`. It gives values of options of the settings file (`settings.ini`) for one run.
+  The file is not changed. Example: `SIMONE_SET=global_illumination_quality=low;rt_dynamic_shadows=off`. An option that the
+  switch sets is fixed for the run, as an option that its own variable sets. The own variable of an option wins. A key or a
+  value that the file does not take gives a warning in the log, and that part is not used. Without the switch nothing changes.
+  Measured with `SIMONE_GPU_PASSES` in the world on an RTX 4060 at 1920x1080 with DLSS performance and a cap of 20 frames a
+  second, one run for each value: `global_illumination_quality=low` lowers the work of the card from 29.6 ms to 28.7 ms a
+  frame. The other quality options at their lowest values give no change, because the title already uses low values.
+  No shader recompile follows from this change.
+- The documents now list `SIMONE_DLSS_PRESET` (the model preset of DLSS upscaling, `M` by default). The switch is not new.
+  Measured as above, one run: preset `F` lowers the DLSS pass from 1.55 ms to 0.52 ms a frame.
+- New switch: `SIMONE_GPU_PASSES=1` (off by default, read once, a number of seconds is also valid). It is a measurement tool for the GPU time of the title's frame.
+  The host command lists take one timestamp at each pass boundary. A pass is a run of draws with the same render targets and depth texture in one render phase of the title,
+  a run of compute dispatches, a run of copies, resolves or clears, or one kind of work of simone's own (DLSS and FSR upscaling, uploads, copies back, the present's copy).
+  Every 10 seconds the log has the 70 passes with the most GPU time a frame, with their targets, draw counts and top programs,
+  one line for each render phase of the title with the time of its draws, compute dispatches, copies, resolves and clears,
+  and the sum of all passes against the time of the lists and the span of the queue (the coverage). The title's render phases name the passes.
+  All passes with the same signature are one line. A frame is one present of the title.
+  The title sends no PIX marker calls (the logs of seven runs have no `method: not implemented` line for them), so the phases are the only marker text.
+  Without the switch, each place costs one cached check. No shader recompile follows from this change.
 - New cargo profile `fast` (`cargo build --profile fast -p simone`): the release profile with fat LTO
   and one codegen unit. The release profile does not change. Build it with
   `RUSTFLAGS="-C target-cpu=x86-64-v3"` for a CPU with AVX2. New cargo feature `mimalloc` (off by
@@ -424,6 +497,16 @@ minutes at the next start). The shader fixes below cause it. The CVV option unde
   Without `SIMONE_CARD_TIMES` the cost is one read of a cached flag at each stage.
 
 ### Changed
+- The copies between a depth texture and its colour twin are recorded together for each barrier call of
+  the title. Before, each entry of the call moved the twin to a copy state, made one copy and moved the
+  twin back. The title names the slices of a small shadow map one by one (3 or 6 entries in one call), or
+  8 maps in one call. Now one `ResourceBarrier` call moves all the twins of the call, the copies follow in
+  the order of the title, and one call moves the twins back. The copies are the same, so the picture is the
+  same. Measured on an RTX 4060 in a room with local lights, one run for each mode with
+  `SIMONE_GPU_PASSES`: the pass "depth textures and their twins" takes 0.43 ms a frame and not 0.47 ms.
+  The change of the frame sum is smaller than the difference between two runs, so the frame rate does not
+  change in a way that a player can see. `SIMONE_TWIN_BATCH=0` gives the earlier recording. No shader
+  recompile follows from this change.
 - The title thread priority cap (`SIMONE_TITLE_PRIORITY_CAP`) and the audio priority
   (`SIMONE_AUDIO_PRIORITY`) now work together on one thread. The cap holds a request of the title for
   "highest" at above normal until simone sees the thread do audio work with a deadline. Then simone raises
@@ -571,6 +654,89 @@ minutes at the next start). The shader fixes below cause it. The CVV option unde
   the COM reference.
 
 ### Fixed
+- The adaptive stream budget (`SIMONE_STREAM_BUDGET_ADAPT`) could put the stream pool of the title
+  above its budget and leave it there. The title gets no stream memory while the use of its pool is
+  above the budget. The log of one session of 2 hours 48 minutes on a card of 8 GB shows this
+  sequence. The card was over its memory target for 151 of 167 minutes. In the first 34 seconds of a
+  pause simone lowered the budget by four steps, to 166 MB below the use of the pool, and the title
+  did not go below that use. After the pause simone refused the title about 38,000 times each second.
+  The title read no mip and made 689 storage requests in a minute (42,491 in the minute before). The
+  world had about 1,240 draws in a frame (about 5,300 before). The player saw a grey picture, the
+  pause menu did not bring the game picture back, and the player closed the game. A test in the lab
+  shows the effect in a smaller form. A pause left the use of the pool 340 MB above its budget. The
+  car then moved away, and in 16 seconds the draws in a frame went from about 5,350 to about 2,500.
+  The world had blurred surfaces without detail and models of low detail. The picture came back 21
+  seconds after the pause, when the title had brought the use of its pool below the budget. With the
+  changes, the same test kept 4,966 to 7,295 draws in a frame and a correct picture. The tests did
+  not show a full grey picture. In the tests the title could always go below the budget, and in the
+  session of the log it did not. At a scene with no movement the title held its draws with a budget
+  1000 MB below the use of the pool. The changes:
+  - simone gives no step back in a pause. When the card is over its target with less than 64 MiB of
+    kept textures for 5 seconds, simone lowers the pool budget by one step of 64 MiB while the world
+    runs. It does this 10 seconds or more after a pause, at most one time each 20 seconds, only while
+    the use of the pool is at or below the budget, and never below the start value. After such a step
+    no step up is made for 300 seconds.
+  - When the use of the pool stays above the budget for 6 seconds of the world, simone raises the
+    budget to the first step at or above the use, and gives no step back for 900 seconds. The log
+    line is `streamed memory: pool budget put back from ...`. If a pause starts before the title is
+    below a step that simone gave back, simone puts that step back at once.
+  - The loan of a pause (384 MiB) starts from the use of the pool when that use is above the budget,
+    by at most 256 MiB. `SIMONE_STREAM_PAUSE_LOAN_MB=<MiB>` sets the loan. A test showed why the loan
+    is necessary: when simone refused the title in a pause, a blurred picture without the menu
+    stayed for 31 seconds after the key that closes the pause menu, and then the world came back.
+  - A step up must leave 512 MiB of room on the card (256 MiB before). The last three steps up of
+    that session had 421, 330 and 351 MB of room. simone does not make such steps now.
+  - A step up is possible 5 seconds after a load, a menu or a pause (30 seconds before). Thus the
+    first step comes 7 seconds after the world starts, when the pool is full, the title is refused
+    and the card has the room. A measurement at a stand on a card of 8 GB gave the reason: the start
+    value of 2,396 MB is 40 MB below the 2,436 MB that the title uses there. With the start value
+    simone refused the title 5,900 to 86,700 times each second, and the title read 14 to 41 MB each
+    second from the disk. With room, simone refused nothing and the title read 3.4 MB each second.
+    The start value does not change. It is the lowest value of the budget, also when the card is
+    over its target, and simone can give a step back.
+  - Each pause writes its account at INFO: one line after 10 seconds and one line at its end
+    (`streamed memory: the title is paused for ...`, `streamed memory: a pause of ... ended`). The
+    lines give the draws in a frame, the use and the budget of the pool, and how many requests simone
+    lent and refused in the pause. The line `streamed memory: pool budget lowered from ...` now says
+    `while the world runs` or `in a pause`, and gives the use of the pool.
+
+  A limit that the tests showed: a smaller pool does not lower the memory use of the card. In a test
+  the title gave back about 180 MB of its pool after three steps, and the use of the card stayed at
+  about 7270 MB. The texture heaps of simone keep the space that the title frees, because a heap block of
+  64 MiB goes back to the system only when it is empty. Thus the larger room of a step up is what
+  keeps the card below its target, and the steps back do not bring a card down that is already over
+  it. `SIMONE_STREAM_BUDGET_SHED=0` gives the behaviour before this change, and
+  `SIMONE_STREAM_BUDGET_MARGIN_MB=<MiB>` sets the room of a step up. All of these switches are read
+  once at the start. No shader recompile follows from this change.
+- New warnings for two faults that left a picture or a part of it not shown with no line in the log
+  of a release build: a later plane of a present (the interface, when the title presents it apart) that
+  has no host texture, and a present for which the swap chain gave no back buffer. Each warning comes
+  at the first, second, fourth, eighth time and so on. New log line at INFO one time each minute,
+  below the line `card memory, last minute`: `card memory by pool, last minute` gives the card memory
+  of each pool of simone, the free space in the heaps of simone, and the memory that no pool names.
+  With it a later log shows which pool grows in a long session. New test switches, not for play:
+  `SIMONE_TEST_CARD_BALLAST_MB=<MiB>` with `SIMONE_TEST_CARD_BALLAST_AFTER_S=<seconds>` takes card
+  memory away after the world has run for that time, so that a test of some minutes puts the card over
+  its target, and `SIMONE_TEST_CARD_BALLAST_FOR_S=<seconds>` gives it back after that time.
+  `SIMONE_TEST_PAUSE_BUDGET_CUT_MB=<MiB>` puts the stream budgets below the use of the pool at the
+  start of each pause. No shader recompile follows from this change.
+- The sound of the title now comes back after Windows loses its last playback device and gets one
+  again. Before, the title stayed silent until the game restarted. This occurred in a session of
+  4 h 49 min: the sound connection of the display went away for 2 seconds, and it was the only
+  active playback device at that time. The cause is in the title. At such a loss the title goes into
+  a mode without an audio output. Its recovery sets the outputs up again when a device is back, but
+  it leaves the mode only if the first setup at the start of the game failed. simone now sets the
+  mark of the title that makes the recovery leave the mode after the next good setup. While the
+  title is in the mode, a thread of simone looks at the state of the title two times each second.
+  If a device is back and the title is still in the mode, simone asks the title for a new setup, at
+  most 5 times. simone changes no code of the title for this. Measured in the world, with each
+  active playback device hidden for 4 seconds: before the fix the speaker had no signal in 192 of
+  192 looks after the return (45 seconds). With the fix the speaker had a signal in 186 of 187
+  looks, and the title left the mode 4.3 seconds after it went into the mode. The log has a warning
+  at the loss ("Windows has no playback device that the title can use") and a line at the return
+  ("the title has an output again, after N s without one"). `SIMONE_AUDIO_OUTPUT_RETURN=0` turns
+  this off. A game that starts without a usable playback device behaves as before. Game build
+  1.0.2.1 only. No shader recompile follows from this change.
 - The `lod_scale` option of `settings.ini` and of the `F10` menu now keeps its value. Before, the
   start-up of the title's level-of-detail system wrote 1 over the value at the start of a session, so
   the option did nothing. simone now writes the value again after that start-up. The log shows a

@@ -165,6 +165,14 @@ fn ns(time: Duration) -> u64 {
 pub(super) fn started(queued: Duration, helper: bool, running: usize) {
     COUNTS.queue.add(queued);
     COUNTS.most_running.fetch_max(running as u64, Relaxed);
+    {
+        // (The frame trace, `SIMONE_FRAME_TRACE`: how long the requests waited.)
+        use simone_gpu::frametrace::{Count, add, most};
+        let us = queued.as_micros() as u64;
+        add(Count::StorageStarts, 1);
+        add(Count::StorageWaitUs, us);
+        most(Count::StorageWaitMostUs, us);
+    }
     if helper {
         COUNTS.by_helpers.fetch_add(1, Relaxed);
     }
@@ -181,6 +189,13 @@ pub(super) fn finished(served: Served, bytes: u32, memory_source: bool, busy: Du
     COUNTS.requests[kind].fetch_add(1, Relaxed);
     COUNTS.bytes[kind].fetch_add(u64::from(bytes), Relaxed);
     COUNTS.busy_ns.fetch_add(ns(busy), Relaxed);
+    {
+        // (The frame trace, `SIMONE_FRAME_TRACE`: the requests by frame.)
+        use simone_gpu::frametrace::{Count, add};
+        add(Count::StorageRequests, 1);
+        add(Count::StorageBytes, u64::from(bytes));
+        add(Count::StorageBusyUs, busy.as_micros() as u64);
+    }
     if kind == 1 {
         COUNTS.decoded_ns.fetch_add(ns(busy), Relaxed);
     }
@@ -219,6 +234,7 @@ pub(super) fn store_put(bytes: usize) {
 /// `waiting` requests wait for a worker after a Submit.
 pub(super) fn waiting(waiting: usize) {
     COUNTS.most_waiting.fetch_max(waiting as u64, Relaxed);
+    simone_gpu::frametrace::most(simone_gpu::frametrace::Count::StorageWaiting, waiting as u64);
 }
 
 /// A start waited for staging room.

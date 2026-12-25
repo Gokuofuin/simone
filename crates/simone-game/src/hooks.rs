@@ -1201,6 +1201,207 @@ impl AudioMixUnlock {
     }
 }
 
+/// The way back out of the title's mode without an audio output
+/// (`apps/simone` `hooks.rs` `audio_output_return`).
+///
+/// The title's audio thread (title+0x1E9_5040) enters the mode
+/// (`AudioMixUnlock::no_output` with 1) on a pass that finds the engine's
+/// count of active playback endpoints at 0 ([`Self::endpoints`], which
+/// `aud_engine_init_devices_q` writes from the host's enumeration). That
+/// happens when the host's last active playback endpoint goes away while
+/// the title runs: a display with sound that the card enumerates again, a
+/// wireless speaker that disconnects. The endpoint notification asks for a
+/// new setup ([`Self::request`] sets [`Self::change_pending`]), the audio
+/// thread wakes the recovery thread (title+0x1DA_8740), and that tears the
+/// outputs down and runs the setup every 100 ms until it succeeds. But
+/// after the setup that succeeds it leaves the mode only when the byte at
+/// [`Self::setup_flag`] is 1 ([`Self::leave_check`]), and only the title's
+/// start sets that byte, while its first setup has not succeeded. So a
+/// loss in the middle of a session is one-way: the outputs exist again,
+/// the engine stays in the mode, and the title is silent until it
+/// restarts. On the console the endpoint never goes away.
+///
+/// The layer sets the byte when the audio thread enters the mode
+/// ([`Self::loop_entry`]), which is the state the title's own start leaves
+/// after a failed setup, so the recovery thread's next good setup leaves
+/// the mode. A thread of ours covers the orders in which the two title
+/// threads can miss each other ([`OutputWatch`]).
+#[derive(Debug, Clone, Copy)]
+pub struct AudioOutputReturn {
+    /// Offset in the image of the byte that is 1 while the title's setup
+    /// of the playback device has not succeeded since the start
+    /// (`.data`). The recovery thread clears it and leaves the mode
+    /// without an output after a setup that succeeds while it is 1.
+    pub setup_flag: usize,
+    /// The recovery thread's check of it after a good setup: `cmp byte
+    /// [rip + disp32], 1` followed by `je rel8` to the code that clears
+    /// the byte and leaves the mode. Read to know the build's code is the
+    /// one this table describes.
+    pub leave_check: CodeBytes<9>,
+    /// The title's own request for a new setup of the outputs, which the
+    /// endpoint notifications call with the engine in rcx: `if
+    /// !recovering && recovered { change_pending = 1 }`, a leaf. Its
+    /// bytes hold the three offsets below.
+    pub request: CodeBytes<28>,
+    /// The audio thread's `cmp dword [rsi + endpoints], 0`, which holds
+    /// that offset.
+    pub endpoints_check: CodeBytes<7>,
+    /// The audio thread's entry into the mode: `mov rcx, rsi; mov dl, 1;
+    /// call` of `AudioMixUnlock::no_output`. The layer acts on an entry
+    /// that returns to the end of these bytes ([`Self::loop_return`]),
+    /// and leaves the entry of the title's start (after a setup that
+    /// failed, with the byte set by the title) as it is.
+    pub loop_entry: CodeBytes<10>,
+    /// The store of the mode in `AudioMixUnlock::no_output`, `mov [rdi +
+    /// mode], bl`, which holds that offset.
+    pub mode_store: CodeBytes<6>,
+    /// Offsets in the engine (rcx of `AudioMixUnlock::no_output`). A
+    /// byte: 1 while the engine is in its mode without an output.
+    pub mode: usize,
+    /// A byte: a device change is seen and a new setup is asked for; the
+    /// audio thread wakes the recovery thread for it.
+    pub change_pending: usize,
+    /// A byte: the recovery thread is at work.
+    pub recovering: usize,
+    /// A byte: the last setup of the outputs succeeded.
+    pub recovered: usize,
+    /// A dword: the host's active playback endpoints at the last setup.
+    pub endpoints: usize,
+}
+
+/// Bytes of title code at an offset in the image.
+#[derive(Debug, Clone, Copy)]
+pub struct CodeBytes<const N: usize> {
+    pub rva: usize,
+    pub bytes: [u8; N],
+}
+
+impl AudioOutputReturn {
+    /// The offset in the image of the byte [`Self::leave_check`] reads.
+    pub fn checked_flag(&self) -> usize {
+        let b = &self.leave_check.bytes;
+        let disp = i32::from_le_bytes([b[2], b[3], b[4], b[5]]) as i64;
+        // RIP is past the 7 bytes of the `cmp` (opcode, modrm, disp32, imm8).
+        (self.leave_check.rva as i64 + 7 + disp) as usize
+    }
+
+    /// The offset in the image that the audio thread's entry into the
+    /// mode returns to.
+    pub fn loop_return(&self) -> usize {
+        self.loop_entry.rva + self.loop_entry.bytes.len()
+    }
+
+    /// The offset in the image of the function [`Self::loop_entry`] calls.
+    pub fn loop_entry_target(&self) -> usize {
+        let b = &self.loop_entry.bytes;
+        let rel = i32::from_le_bytes([b[6], b[7], b[8], b[9]]) as i64;
+        (self.loop_return() as i64 + rel) as usize
+    }
+}
+
+/// What the title's audio engine says of its outputs, as read from its
+/// memory ([`AudioOutputReturn`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputState {
+    /// The engine is in its mode without an output.
+    pub no_output: bool,
+    /// Active playback endpoints at the title's last setup.
+    pub endpoints: u32,
+    /// The recovery thread is at work.
+    pub recovering: bool,
+    /// The last setup of the outputs succeeded.
+    pub recovered: bool,
+}
+
+impl OutputState {
+    /// The outputs are set up and nothing is at work on them, but the
+    /// engine is in its mode without one: the state nothing in the title
+    /// leaves.
+    pub fn stuck(&self) -> bool {
+        self.no_output && self.endpoints > 0 && self.recovered && !self.recovering
+    }
+}
+
+/// What the watch asks for after a look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputAction {
+    Nothing,
+    /// Set the setup flag and ask the title for a new setup of its
+    /// outputs, as an endpoint notification does: its recovery thread
+    /// then leaves the mode after the setup.
+    AskForSetup,
+    /// The state is the stuck one and the asks are used up: say so once.
+    GiveUp,
+}
+
+/// Watches the title's mode without an output from a thread of ours, one
+/// look every [`OutputWatch::LOOK_MS`], and asks the title for a new setup
+/// when the mode is stuck ([`OutputState::stuck`]).
+///
+/// The layer's hook sets the setup flag when the audio thread enters the
+/// mode, and the recovery thread then leaves it by itself. The watch is
+/// for what that leaves over: the recovery thread read the flag before the
+/// hook set it (the two run on different threads), or the mode was entered
+/// by a caller the hook does not know. It asks only after
+/// [`OutputWatch::STUCK_LOOKS`] looks in a row saw the stuck state, so a
+/// recovery thread that is between its setup and its leave is not asked
+/// again, waits [`OutputWatch::ASK_GAP_LOOKS`] looks before the next ask,
+/// and stops after [`OutputWatch::MAX_ASKS`] asks in one stay in the mode.
+#[derive(Debug, Default)]
+pub struct OutputWatch {
+    stuck_looks: u32,
+    looks_since_ask: Option<u32>,
+    asks: u32,
+    gave_up: bool,
+}
+
+impl OutputWatch {
+    /// Milliseconds between two looks.
+    pub const LOOK_MS: u64 = 500;
+    /// Looks in a row that must see the stuck state before an ask.
+    pub const STUCK_LOOKS: u32 = 2;
+    /// Looks between two asks (5 s).
+    pub const ASK_GAP_LOOKS: u32 = 10;
+    /// Asks in one stay in the mode.
+    pub const MAX_ASKS: u32 = 5;
+
+    /// Asks made in this stay in the mode.
+    pub fn asks(&self) -> u32 {
+        self.asks
+    }
+
+    /// One look at the engine.
+    pub fn look(&mut self, state: OutputState) -> OutputAction {
+        if !state.no_output {
+            *self = Self::default();
+            return OutputAction::Nothing;
+        }
+        if let Some(n) = &mut self.looks_since_ask {
+            *n += 1;
+        }
+        if !state.stuck() {
+            self.stuck_looks = 0;
+            return OutputAction::Nothing;
+        }
+        self.stuck_looks += 1;
+        if self.stuck_looks < Self::STUCK_LOOKS {
+            return OutputAction::Nothing;
+        }
+        if self.looks_since_ask.is_some_and(|n| n < Self::ASK_GAP_LOOKS) {
+            return OutputAction::Nothing;
+        }
+        if self.asks >= Self::MAX_ASKS {
+            let first = !self.gave_up;
+            self.gave_up = true;
+            return if first { OutputAction::GiveUp } else { OutputAction::Nothing };
+        }
+        self.asks += 1;
+        self.looks_since_ask = Some(0);
+        self.stuck_looks = 0;
+        OutputAction::AskForSetup
+    }
+}
+
 /// The title's fence wait and its default comparison helper.
 #[derive(Debug, Clone, Copy)]
 pub struct FenceWait {
@@ -1297,6 +1498,7 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    pub audio_output_return: Option<AudioOutputReturn>,
     pub first_person: Option<FirstPerson>,
     pub detail: Option<Detail>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
@@ -2016,6 +2218,34 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
+    audio_output_return: Some(AudioOutputReturn {
+        setup_flag: 0x9AE_A330,
+        // cmp byte [rip + 7D41B5Dh], 1; je +0Ch (clear the byte, leave the mode).
+        leave_check: CodeBytes { rva: 0x1DA_87CC, bytes: [0x80, 0x3D, 0x5D, 0x1B, 0xD4, 0x07, 0x01, 0x74, 0x0C] },
+        // mov al, [rcx+3CEBBh]; test al, 1; jne ret; mov al, [rcx+3CEBCh];
+        // test al, 1; je ret; mov byte [rcx+3CEBAh], 1; ret.
+        request: CodeBytes {
+            rva: 0x43A_D600,
+            bytes: [
+                0x8A, 0x81, 0xBB, 0xCE, 0x03, 0x00, 0xA8, 0x01, 0x75, 0x11, 0x8A, 0x81, 0xBC, 0xCE, 0x03, 0x00, 0xA8, 0x01,
+                0x74, 0x07, 0xC6, 0x81, 0xBA, 0xCE, 0x03, 0x00, 0x01, 0xC3,
+            ],
+        },
+        // cmp dword [rsi+3DD80h], 0.
+        endpoints_check: CodeBytes { rva: 0x1E9_512D, bytes: [0x83, 0xBE, 0x80, 0xDD, 0x03, 0x00, 0x00] },
+        // mov rcx, rsi; mov dl, 1; call title+0x5A6_5430.
+        loop_entry: CodeBytes {
+            rva: 0x1E9_54AE,
+            bytes: [0x48, 0x89, 0xF1, 0xB2, 0x01, 0xE8, 0x78, 0xFF, 0xBC, 0x03],
+        },
+        // mov [rdi+3CDF9h], bl.
+        mode_store: CodeBytes { rva: 0x5A6_544B, bytes: [0x88, 0x9F, 0xF9, 0xCD, 0x03, 0x00] },
+        mode: 0x3_CDF9,
+        change_pending: 0x3_CEBA,
+        recovering: 0x3_CEBB,
+        recovered: 0x3_CEBC,
+        endpoints: 0x3_DD80,
+    }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
@@ -2133,6 +2363,150 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    /// The offsets the layer reads and writes are the ones the title's
+    /// own code uses: the recovery thread's check reads the setup flag,
+    /// the title's request reads `recovering` and `recovered` and writes
+    /// `change_pending`, the audio thread compares `endpoints`, and the
+    /// mode's setter stores `mode`.
+    #[test]
+    fn the_audio_output_offsets_are_the_ones_in_the_titles_code() {
+        let at = |bytes: &[u8], i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+        for h in HOOKS {
+            let Some(p) = h.audio_output_return else { continue };
+            assert!(h.audio_mix_unlock.is_some(), "the mode's setter is hooked for it");
+            let c = &p.leave_check.bytes;
+            assert_eq!(c[..2], [0x80, 0x3D], "cmp byte [rip + disp32], imm8");
+            assert_eq!(c[6..8], [0x01, 0x74], "with 1, then je rel8");
+            assert_eq!(p.checked_flag(), p.setup_flag);
+            let r = &p.request.bytes;
+            assert_eq!(r[..2], [0x8A, 0x81], "mov al, [rcx + disp32]");
+            assert_eq!(at(r, 2), p.recovering);
+            assert_eq!(r[10..12], [0x8A, 0x81], "mov al, [rcx + disp32]");
+            assert_eq!(at(r, 12), p.recovered);
+            assert_eq!(r[20..22], [0xC6, 0x81], "mov byte [rcx + disp32], imm8");
+            assert_eq!(at(r, 22), p.change_pending);
+            assert_eq!(r[26..], [0x01, 0xC3], "1, then ret");
+            let e = &p.endpoints_check.bytes;
+            assert_eq!(e[..2], [0x83, 0xBE], "cmp dword [rsi + disp32], imm8");
+            assert_eq!(at(e, 2), p.endpoints);
+            let l = &p.loop_entry.bytes;
+            assert_eq!(l[..6], [0x48, 0x89, 0xF1, 0xB2, 0x01, 0xE8], "mov rcx, rsi; mov dl, 1; call rel32");
+            assert_eq!(p.loop_entry_target(), h.audio_mix_unlock.unwrap().no_output.rva);
+            let m = &p.mode_store.bytes;
+            assert_eq!(m[..2], [0x88, 0x9F], "mov [rdi + disp32], bl");
+            assert_eq!(at(m, 2), p.mode);
+            let setter = h.audio_mix_unlock.unwrap().no_output;
+            assert!(
+                (setter.rva + setter.entry.len()..setter.rva + 0x40).contains(&p.mode_store.rva),
+                "the store is in the setter, after the bytes its hook moves"
+            );
+        }
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.audio_output_return)
+            .expect("the build's entry");
+        assert_eq!(p.checked_flag(), 0x9AE_A330);
+        assert_eq!(p.loop_return(), 0x1E9_54B8);
+    }
+
+    fn output(no_output: bool, endpoints: u32, recovering: bool, recovered: bool) -> OutputState {
+        OutputState { no_output, endpoints, recovering, recovered }
+    }
+
+    /// Only one state is the stuck one: in the mode, with endpoints, a
+    /// good last setup and no recovery at work.
+    #[test]
+    fn the_stuck_state_is_the_mode_with_outputs_set_up_and_no_recovery_at_work() {
+        assert!(output(true, 1, false, true).stuck());
+        assert!(output(true, 3, false, true).stuck());
+        assert!(!output(false, 1, false, true).stuck(), "not in the mode");
+        assert!(!output(true, 0, false, true).stuck(), "the host has no endpoint");
+        assert!(!output(true, 1, true, true).stuck(), "the recovery thread works");
+        assert!(!output(true, 1, true, false).stuck(), "the recovery thread works");
+        assert!(!output(true, 1, false, false).stuck(), "the last setup failed");
+    }
+
+    /// The owner's case with the hook's flag in place: the endpoint goes,
+    /// the recovery thread retries, the endpoint returns, the title leaves
+    /// the mode by itself. The watch asks for nothing.
+    #[test]
+    fn the_watch_asks_for_nothing_while_the_title_recovers_by_itself() {
+        let mut w = OutputWatch::default();
+        for _ in 0..8 {
+            assert_eq!(w.look(output(true, 0, true, false)), OutputAction::Nothing);
+        }
+        // The setup succeeded and the leave follows at once: one look may see the stuck state.
+        assert_eq!(w.look(output(true, 1, false, true)), OutputAction::Nothing);
+        assert_eq!(w.look(output(false, 1, false, true)), OutputAction::Nothing);
+        assert_eq!(w.asks(), 0);
+    }
+
+    /// The recovery thread read the flag before the hook set it: the mode
+    /// stays with the outputs set up. The watch asks on the second look
+    /// that sees it, and is new again once the mode is left.
+    #[test]
+    fn the_watch_asks_for_a_setup_when_the_mode_is_stuck() {
+        let mut w = OutputWatch::default();
+        let stuck = output(true, 1, false, true);
+        assert_eq!(w.look(stuck), OutputAction::Nothing);
+        assert_eq!(w.look(stuck), OutputAction::AskForSetup);
+        assert_eq!(w.asks(), 1);
+        // The title works on it, then leaves the mode.
+        assert_eq!(w.look(output(true, 1, true, false)), OutputAction::Nothing);
+        assert_eq!(w.look(output(false, 1, false, true)), OutputAction::Nothing);
+        assert_eq!(w.asks(), 0);
+        // A later stay in the mode starts from nothing.
+        assert_eq!(w.look(stuck), OutputAction::Nothing);
+        assert_eq!(w.look(stuck), OutputAction::AskForSetup);
+    }
+
+    /// A stuck state that is not seen twice in a row is a recovery in
+    /// motion, not a stuck mode.
+    #[test]
+    fn the_watch_does_not_ask_on_a_single_stuck_look() {
+        let mut w = OutputWatch::default();
+        for _ in 0..6 {
+            assert_eq!(w.look(output(true, 1, false, true)), OutputAction::Nothing);
+            assert_eq!(w.look(output(true, 1, true, false)), OutputAction::Nothing);
+        }
+        assert_eq!(w.asks(), 0);
+    }
+
+    /// If the title does not act on an ask, the next one comes after the
+    /// gap, and after the last one the watch says once that it gives up.
+    #[test]
+    fn the_watch_spaces_its_asks_and_gives_up_after_the_last() {
+        let mut w = OutputWatch::default();
+        let stuck = output(true, 1, false, true);
+        let mut asks_at = Vec::new();
+        let mut gave_up_at = Vec::new();
+        for look in 0..200 {
+            match w.look(stuck) {
+                OutputAction::AskForSetup => asks_at.push(look),
+                OutputAction::GiveUp => gave_up_at.push(look),
+                OutputAction::Nothing => {}
+            }
+        }
+        assert_eq!(asks_at.len(), OutputWatch::MAX_ASKS as usize);
+        assert_eq!(asks_at[0], 1);
+        for pair in asks_at.windows(2) {
+            assert_eq!(pair[1] - pair[0], OutputWatch::ASK_GAP_LOOKS);
+        }
+        assert_eq!(gave_up_at.len(), 1, "said once");
+        assert!(gave_up_at[0] > *asks_at.last().unwrap());
+    }
+
+    /// With no endpoint the title's own retry is the only work: the watch
+    /// stays out of it however long it lasts.
+    #[test]
+    fn the_watch_stays_out_while_the_host_has_no_endpoint() {
+        let mut w = OutputWatch::default();
+        for _ in 0..1000 {
+            assert_eq!(w.look(output(true, 0, true, false)), OutputAction::Nothing);
+            assert_eq!(w.look(output(true, 0, false, false)), OutputAction::Nothing);
+        }
+        assert_eq!(w.asks(), 0);
     }
 
     /// Each density getter starts with `vmovss xmm0, [rip + disp32]`, the

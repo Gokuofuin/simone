@@ -463,6 +463,15 @@ fn parse_audio_priority(value: Option<&str>) -> i32 {
         .map_or(2, |p| p.clamp(-2, 2))
 }
 
+/// `SIMONE_XMA_PRIORITY=<-2..2>`: the priority of the XMA decoder thread.
+/// Not given: 1 (above normal), or 2 (highest) when the replay pool runs
+/// above normal (`pool_above`), so that the decoder stays ahead of it.
+fn parse_xma_priority(value: Option<&str>, pool_above: bool) -> i32 {
+    value
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map_or(if pool_above { 2 } else { 1 }, |p| p.clamp(-2, 2))
+}
+
 /// The threads of the title [`mark_audio_thread`] raises at most: a title
 /// that sends audio commands from its general job threads must not get
 /// them all raised.
@@ -600,6 +609,7 @@ pub(crate) fn mark_audio_thread(work: AudioWork) {
 mod thread_setup_tests {
     use super::{
         audio_thread_priority, out_of_the_priority_cap, parse_audio_ftz, parse_audio_priority,
+        parse_xma_priority,
     };
 
     #[test]
@@ -618,6 +628,23 @@ mod thread_setup_tests {
         assert_eq!(parse_audio_priority(Some("9")), 2);
         assert_eq!(parse_audio_priority(Some("-9")), -2);
         assert_eq!(parse_audio_priority(Some("high")), 2);
+    }
+
+    #[test]
+    fn the_xma_decoder_priority_follows_the_replay_pool_unless_given() {
+        // Not given: above normal, and highest with the pool above normal.
+        assert_eq!(parse_xma_priority(None, false), 1);
+        assert_eq!(parse_xma_priority(None, true), 2);
+        assert_eq!(parse_xma_priority(Some("high"), false), 1);
+        assert_eq!(parse_xma_priority(Some("high"), true), 2);
+        // Given: as asked, in both cases.
+        for pool_above in [false, true] {
+            assert_eq!(parse_xma_priority(Some(" 1 "), pool_above), 1);
+            assert_eq!(parse_xma_priority(Some("0"), pool_above), 0);
+            assert_eq!(parse_xma_priority(Some("2"), pool_above), 2);
+            assert_eq!(parse_xma_priority(Some("9"), pool_above), 2);
+            assert_eq!(parse_xma_priority(Some("-9"), pool_above), -2);
+        }
     }
 
     #[test]
@@ -1931,11 +1958,16 @@ fn voice_log(xma: &Xma) {
 
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
-/// `SIMONE_XMA_PRIORITY=<-2..2>` (not given: above normal). At normal
+/// `SIMONE_XMA_PRIORITY=<-2..2>` (not given: above normal, or highest with
+/// the replay pool above normal, [`parse_xma_priority`]). At normal
 /// priority the decoder took its turn with every thread of the frame, and on
 /// a CPU of 8 cores a voice's output ring ran dry under a submission's load:
-/// the audio lagged and stuttered (#1970). Above normal it runs ahead of
-/// them, and still behind the title's own mixer; a user of many cores who
+/// the audio lagged and stuttered (#1970). Above normal it ran ahead of
+/// them, until threads of the frame ran above normal too: the title's job
+/// threads with the priority cap, and the replay pool
+/// (`SIMONE_REPLAY_PRIORITY`), with which it woke late more often in a drive
+/// (`xma_wake_late`). At highest it runs ahead of the pool again, and still
+/// behind the title's own mixer; a user of many cores who
 /// rather keeps the decoder out of the way of everything sets 0. The thread
 /// flushes denormal floats ([`flush_denormals_on_this_thread`]) and feeds
 /// the minute's line ([`health`]). If it does not start, the log says so
@@ -1943,10 +1975,10 @@ fn voice_log(xma: &Xma) {
 fn wake_decoder() {
     static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
     let decoder = DECODER.get_or_init(|| {
-        let priority = std::env::var("SIMONE_XMA_PRIORITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(1, |p| p.clamp(-2, 2));
+        let priority = parse_xma_priority(
+            std::env::var("SIMONE_XMA_PRIORITY").ok().as_deref(),
+            simone_gpu::list::replay_pool_above_normal(),
+        );
         tracing::info!(priority, "XMA decoder: thread (SIMONE_XMA_PRIORITY)");
         let spawned = std::thread::Builder::new()
             .name("simone XMA decoder".into())
