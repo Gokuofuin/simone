@@ -25,7 +25,7 @@ use std::sync::{Mutex, RwLock};
 /// big buffers cost more than the copies they saved.
 pub(crate) const PAGE: usize = 64 << 10;
 /// The kernel's page, the unit of its answers.
-const KERNEL_PAGE: usize = 4096;
+pub(crate) const KERNEL_PAGE: usize = 4096;
 
 struct Journal {
     /// Numbers the askings; 0 is "never".
@@ -187,13 +187,29 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let _zone = simone_tracy::zone!("write watch: one asking");
     ask_once_end();
     ask_ahead(ranges);
+    ask_once_alone(ranges);
+}
+
+/// The second part of [`ask_once`], after its [`ask_ahead`]: asks about the
+/// ranges that lie alone, and lets the asking stand.
+///
+/// It takes a number of its own, also when `ask_ahead` took one. The
+/// journal's lock is free between the two parts, and what this part finds
+/// written is noted after that. Noted under the first part's number, a page
+/// would look old to a reader that got its number in between (that number
+/// from the journal, or a higher one from an asking of its own): its copy
+/// would keep the page's old bytes until the title wrote the page again.
+/// No number given out may be as high as a note made after it.
+///
+/// No thread reads the journal between the parts as the callers stand:
+/// every user of the journal runs inside a submission (`Host::submit`, and
+/// the refresh jobs it waits for), one submission at a time. The number of
+/// its own makes that no condition of this function.
+fn ask_once_alone(ranges: &[(usize, usize)]) {
     let mut j = journal_write();
     let j = &mut *j;
-    if j.ahead.is_empty() {
-        // `ask_ahead` asked nothing (fewer than two ranges).
-        j.asked += 1;
-        j.ahead_asked = j.asked;
-    }
+    j.asked += 1;
+    j.ahead_asked = j.asked;
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
     // such range asked again at each of its 70 flushes (one run: 2,300
@@ -240,12 +256,25 @@ pub(crate) fn wrote(at: usize, len: usize) {
         return;
     }
     let mut j = journal_write();
-    if !j.kept {
-        return;
+    if j.kept {
+        note_write(&mut j, at, len);
     }
+}
+
+/// A number above every number given out, for what is noted in the same hold
+/// of the journal's lock. An asking ahead that stands gets it too: the
+/// readers it answers from now on hold a number no lower than the note.
+fn next_number(j: &mut Journal) -> u64 {
     j.asked += 1;
-    let now = j.asked;
-    j.ahead_asked = now;
+    if !j.ahead.is_empty() {
+        j.ahead_asked = j.asked;
+    }
+    j.asked
+}
+
+/// The pages of `[at, at + len)` count as written after every asking so far.
+fn note_write(j: &mut Journal, at: usize, len: usize) {
+    let now = next_number(j);
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
         j.written.insert(page, now);
     }
@@ -438,6 +467,87 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
             .map(|(&p, &w)| (p, w))
             .collect(),
     ))
+}
+
+/// What [`fresh`] learned of a range.
+pub(crate) struct Fresh {
+    /// The number the caller keeps for the range: a write the title makes
+    /// after this asking is either still with the kernel or in the journal
+    /// under a higher number.
+    pub(crate) asked: u64,
+    /// The journal's pages (64 KiB) of the range as they stood before this
+    /// asking, each with the asking that last found it written.
+    pub(crate) earlier: Vec<(usize, u64)>,
+    /// The addresses of the kernel's pages (4 KiB) of the range written
+    /// since the kernel was last asked about them, by anyone.
+    pub(crate) found: Vec<usize>,
+}
+
+/// Asks the kernel, now, which of its 4 KiB pages that hold `[start, end)`
+/// the title wrote, and resets them, as every asking does. For a reader that
+/// reads the range right after and must miss no write made before its read
+/// (`crate::upblocks`), on any thread: the answer never comes from an asking
+/// ahead, which is older than the call.
+///
+/// The kernel is asked and its answer noted in one hold of the journal's
+/// lock, under a number above every number given out before: every other
+/// reader of the journal finds a page reset here written. What other
+/// askings reset since the caller's last one is in `earlier`, under a number
+/// above the one the caller kept.
+///
+/// `None`: not write-watched memory of one reservation. Nothing is guarded.
+pub(crate) fn fresh(start: usize, end: usize) -> Option<Fresh> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if known_view(&guards(), first) {
+        crate::vmcalls::spared();
+        return None;
+    }
+    let from = start / KERNEL_PAGE * KERNEL_PAGE;
+    let bytes = end.next_multiple_of(KERNEL_PAGE) - from;
+    let mut count = bytes / KERNEL_PAGE;
+    let mut found = vec![0usize; count];
+    let mut granularity = 0;
+    let mut j = journal_write();
+    // SAFETY: the answer buffer holds `count` entries.
+    let failed = crate::vmcalls::timed(
+        || unsafe {
+            GetWriteWatch(
+                WRITE_WATCH_FLAG_RESET,
+                from as *const _,
+                bytes,
+                found.as_mut_ptr().cast(),
+                &mut count,
+                &mut granularity,
+            )
+        },
+        |r| {
+            if *r == 0 {
+                crate::vmcalls::Vm::Watch
+            } else {
+                crate::vmcalls::Vm::WatchFailed
+            }
+        },
+    ) != 0;
+    if failed {
+        return None;
+    }
+    found.truncate(count);
+    let earlier = j
+        .written
+        .range(first..last)
+        .map(|(&p, &w)| (p, w))
+        .collect();
+    let asked = next_number(&mut j);
+    for at in &found {
+        j.written.insert(at / PAGE, asked);
+    }
+    Some(Fresh {
+        asked,
+        earlier,
+        found,
+    })
 }
 
 /// Guarded blocks of view memory.
@@ -1135,7 +1245,22 @@ pub fn kernel_write_begins(at: usize, len: usize) {
 /// After [`kernel_write_begins`]: the runtime's write into title memory
 /// `[at, at + len)` is done, whole or in part.
 pub fn kernel_wrote(at: usize, len: usize) {
+    if crate::upblocks::watch_mode() != crate::upblocks::WatchMode::Off {
+        kernel_noted(at, len);
+    }
     write_told(at, len);
+}
+
+/// The kernel's write into `[at, at + len)` is in the journal, for the
+/// uploads that leave out what was not written (`SIMONE_UPLOAD_WATCH`). The
+/// kernel may count a page it reads a file into as written when it locks the
+/// page, not when the bytes arrive: an asking of another upload in between
+/// resets the page, and nothing would report the bytes. Noted after they are
+/// in, they are above that asking.
+fn kernel_noted(at: usize, len: usize) {
+    if len != 0 {
+        note_write(&mut journal_write(), at, len);
+    }
 }
 
 // Reads of title memory in place and changes of its mapping keep apart
@@ -1780,5 +1905,215 @@ pub(crate) mod calls {
             total as f64 / frames,
             words.join("; "),
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod once_tests {
+    use super::*;
+
+    /// The journal is one for the process: one of these tests at a time.
+    pub(crate) static ONE: Mutex<()> = Mutex::new(());
+
+    /// Committed write-watched memory of our own. Dropped: no asking
+    /// stands any longer, and the memory is freed.
+    pub(crate) struct Watched(usize);
+
+    impl Watched {
+        pub(crate) fn new(pages: usize) -> Watched {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+            };
+            const MEM_WRITE_WATCH: u32 = 0x20_0000;
+            // SAFETY: a new reservation, at an address the kernel chooses.
+            let at = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    pages * PAGE,
+                    MEM_COMMIT | MEM_RESERVE | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            };
+            assert!(!at.is_null(), "no write-watched memory");
+            Watched(at as usize)
+        }
+
+        /// The bytes of 64 KiB pages `[first, last)` of the memory (pages
+        /// past its end are not ours, and no asking that holds them
+        /// answers).
+        pub(crate) fn pages(&self, first: usize, last: usize) -> (usize, usize) {
+            (self.0 + first * PAGE, self.0 + last * PAGE)
+        }
+
+        /// Four ranges of one submission. The first part of [`ask_once`]
+        /// asks about the first two together (pages 0 to 3): the run of all
+        /// four fails, because the fourth is not in the reservation, and so
+        /// does the half of the last two. The third (pages 2 to 4) then
+        /// lies alone and is the second part's. It shares page 2 with the
+        /// second.
+        fn four(&self) -> [(usize, usize); 4] {
+            [
+                self.pages(0, 1),
+                self.pages(1, 3),
+                self.pages(2, 4),
+                self.pages(4, 5),
+            ]
+        }
+
+        /// The title writes a byte of 64 KiB page `page`.
+        pub(crate) fn write(&self, page: usize) {
+            // SAFETY: committed memory of this reservation.
+            unsafe { ((self.0 + page * PAGE + 100) as *mut u8).write_volatile(1) };
+        }
+
+        /// Every page written once and asked about: the kernel's notes are
+        /// clear.
+        fn clear(&self) {
+            for page in 0..4 {
+                self.write(page);
+            }
+            let all = self.pages(0, 4);
+            assert!(
+                writes(all.0, all.1).is_some(),
+                "the memory is not write-watched"
+            );
+        }
+
+        /// The asking that last found `page` written, as `written` (the
+        /// answer of [`writes`]) has it.
+        fn stamp(&self, page: usize, written: &[(usize, u64)]) -> Option<u64> {
+            let page = self.0 / PAGE + page;
+            written.iter().find(|w| w.0 == page).map(|w| w.1)
+        }
+    }
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            ask_once_end();
+            ask_ahead_done();
+            // SAFETY: the reservation made in `new`, which nothing else holds.
+            unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// A reader that asks between the two parts of [`ask_once`], and a
+    /// write of the title that only the second part finds: the reader's
+    /// next asking must find the page newer than what it holds. (With the
+    /// second part's notes under the first part's number the page had the
+    /// reader's own number, and the copy kept the old bytes.)
+    #[test]
+    fn a_reader_between_the_parts_sees_what_the_second_part_finds() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let m = Watched::new(4);
+        let ranges = m.four();
+        let (second, third) = (ranges[1], ranges[2]);
+        m.clear();
+        ask_once_end();
+        ask_ahead(&ranges);
+        assert!(
+            asked(second.0, second.1).is_some(),
+            "the first part left the second range out"
+        );
+        assert!(
+            asked(third.0, third.1).is_none(),
+            "the third range does not lie alone"
+        );
+        // A refresh of a copy of the second range: what it notes its pages
+        // copied at.
+        let (held, _) = writes(second.0, second.1).expect("write-watched");
+        m.write(2);
+        ask_once_alone(&ranges);
+        assert!(
+            asked(third.0, third.1).is_some(),
+            "the second part left the third range out"
+        );
+        let (_, written) = writes(second.0, second.1).expect("write-watched");
+        let stamp = m.stamp(2, &written);
+        assert!(
+            stamp.is_some_and(|s| s > held),
+            "page 2 was written after the reader asked at {held}, and is noted at {stamp:?}"
+        );
+    }
+
+    /// [`ask_once`] whole: a page written before it is newer than what a
+    /// reader held before, in the ranges of both parts, and a page that was
+    /// not written is not.
+    #[test]
+    fn the_asking_of_a_submission_finds_the_pages_written_before_it() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let m = Watched::new(4);
+        let ranges = m.four();
+        m.clear();
+        let all = m.pages(0, 4);
+        let (held, _) = writes(all.0, all.1).expect("write-watched");
+        m.write(1);
+        m.write(3);
+        ask_once(&ranges);
+        let (_, in_first) = writes(ranges[1].0, ranges[1].1).expect("write-watched");
+        let (_, in_second) = writes(ranges[2].0, ranges[2].1).expect("write-watched");
+        assert!(
+            m.stamp(1, &in_first).is_some_and(|s| s > held),
+            "page 1, of the first part"
+        );
+        assert!(
+            m.stamp(3, &in_second).is_some_and(|s| s > held),
+            "page 3, of the second part"
+        );
+        assert!(
+            m.stamp(2, &in_first).is_none_or(|s| s <= held),
+            "page 2 was not written"
+        );
+    }
+
+    /// [`fresh`] and the other readers reset each other's pages: each finds
+    /// in the journal what the other's asking took from the kernel.
+    #[test]
+    fn a_fresh_asking_and_the_other_readers_hide_no_write_from_each_other() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let m = Watched::new(4);
+        m.clear();
+        let (start, end) = m.pages(1, 3);
+        // An asking ahead stands, and a refresh reads the journal by it.
+        ask_ahead(&[m.pages(0, 1), (start, end)]);
+        let (held, _) = writes(start, end).expect("write-watched");
+        m.write(1);
+        let mine = fresh(start, end).expect("write-watched");
+        assert_eq!(mine.found, vec![start]);
+        let (now, written) = writes(start, end).expect("write-watched");
+        assert_eq!(m.stamp(1, &written), Some(mine.asked));
+        assert!(mine.asked > held && now >= mine.asked);
+        // The other way: a refresh asks the kernel, and resets page 2.
+        ask_ahead_done();
+        m.write(2);
+        writes(start, end).expect("write-watched");
+        let next = fresh(start, end).expect("write-watched");
+        assert!(next.found.is_empty());
+        assert!(m.stamp(2, &next.earlier).is_some_and(|s| s > mine.asked));
+        assert!(m.stamp(1, &next.earlier).is_some_and(|s| s <= mine.asked));
+    }
+
+    /// A file read into a buffer whose pages the kernel counted as written
+    /// before the bytes came, and another upload that asked in between: the
+    /// kernel reports nothing after it, and the note does.
+    #[test]
+    fn a_kernel_write_is_newer_than_an_asking_made_before_its_bytes_came() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let m = Watched::new(4);
+        m.clear();
+        let (start, end) = m.pages(1, 2);
+        let during = fresh(start, end).expect("write-watched");
+        kernel_noted(start + 100, 4096);
+        let after = fresh(start, end).expect("write-watched");
+        assert!(after.found.is_empty(), "the kernel reports a write");
+        assert!(m.stamp(1, &after.earlier).is_some_and(|s| s > during.asked));
+        // Under an asking ahead: its readers find the page newer than what
+        // they hold, and their next number is not below the note.
+        let ranges = [m.pages(0, 1), m.pages(1, 3)];
+        ask_ahead(&ranges);
+        let (held, _) = writes(ranges[1].0, ranges[1].1).expect("write-watched");
+        kernel_noted(ranges[1].0, PAGE);
+        let (now, written) = writes(ranges[1].0, ranges[1].1).expect("write-watched");
+        assert!(m.stamp(1, &written).is_some_and(|s| s > held && s <= now));
     }
 }

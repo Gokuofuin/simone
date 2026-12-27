@@ -307,6 +307,7 @@ fn decoders() -> &'static [Sender<Job>] {
                         use windows_sys::Win32::System::Threading::{
                             GetCurrentThread, SetThreadPriority,
                         };
+                        simone_gpu::threadgroups::enter(simone_gpu::threadgroups::Group::Opus);
                         // SAFETY: this thread's own pseudo handle.
                         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                         super::audio::flush_denormals_on_this_thread();

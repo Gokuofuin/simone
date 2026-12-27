@@ -1,184 +1,133 @@
 # simone
 
-simone is a compatibility layer. It runs Xbox Series titles natively on Windows, from files that you supply. The title's own x86-64 code runs unchanged in the simone process. simone supplies the platform under that code: the system APIs, D3D12.X on host D3D12, the shaders and the data formats.
+**Xbox Series titles on a normal Windows PC, tuned for 8 GB graphics cards and 6-core processors.**
 
-simone runs on NVIDIA, AMD Radeon and Intel Arc cards.
+[Website and download](https://getsimone.pages.dev) | [Settings for 60](#the-settings-that-we-use) | [Measured results](#where-we-are) | [Help](#if-something-goes-wrong)
 
-Website and download: <https://getsimone.pages.dev>
+Most PCs are not high-end PCs. simone is for the others. We play and measure on one modest machine, and a change stays only if it helps that machine or costs it nothing.
 
-**This repository contains no game files, game code or game assets.** You supply your own files. simone is not affiliated with or endorsed by any game developer or publisher.
+simone holds no game. You bring your own files, and they stay on your PC.
 
----
+## The target: 60 on the screen
 
-## Requirements
+The target is 60 pictures a second on an 8 GB card. The game makes 30 of them, and frame generation makes the other 30.
 
-| Part | Minimum |
-|---|---|
-| Operating system | Windows 10 or Windows 11, 64-bit |
-| Graphics card | A card with mesh shaders: NVIDIA RTX 2000 or newer, AMD Radeon RX 6000 or newer, Intel Arc |
-| Graphics memory | 8 GB. 12 GB or more for the full picture. |
-| Memory | 16 GB. simone needs about 11 GB. Set the Windows page file to "System managed". |
-| Files | Your own copy of the title |
+This is not the same as 60 frames from the game. The picture moves like 60, but the controls react like 30. All numbers on this page give both values.
 
-RX 5000, Vega and GTX 10 cards do not have mesh shaders. simone does not run on them.
+## Where we are
 
----
+The test PC: Ryzen 5 5600 (6 cores), GeForce RTX 4060 8 GB, 32 GB of RAM, Windows 10, a screen of 1920x1080. We have no results for a slower PC.
 
-## Quick start
-
-1. Unpack the release package into a new, empty folder. To update, use a new folder too, and copy your old `data\` folder into it. That folder holds your saves and settings.
-2. Open `launcher.cmd`.
-3. On the **Start** tab, click **Browse...** and select the folder with your files.
-4. Click **Use the recommended settings for this PC**.
-5. Click **Start game**.
-
-At the first start, simone builds the shaders for your card. This takes 10 to 30 minutes. A panel at the top of the screen counts the shaders. The game is not frozen. Later starts take seconds. An update that changes the shader translation builds the shaders again.
-
-While the game runs:
-
-| Key | What it does |
-|---|---|
-| **F10** | Opens the graphics settings. A change takes effect at once. |
-| **F9** | Shows the frame rate, the frame times and the memory use. |
-| **F6** | Releases the mouse, or captures it again. |
-
-On a laptop, or on a PC that also has graphics in the CPU, open **Windows Settings → System → Display → Graphics**. Set `bin\simone.exe` to **High performance**.
-
-### Which console the launcher picks
-
-| Graphics memory | Console | Result |
+| Scene, 27 December 2026 | From the game | On the screen |
 |---|---|---|
-| 12 GB or more | Xbox Series X | The full picture |
-| 8 to 10 GB | Xbox Series S | Lower detail. Textures are one level lower. |
+| On foot, after the scene settles | 30 | 59 to 60 |
+| Busy street | 25 | about 50 |
+| Fast drive through the city | 22 to 24 | 44 to 48 |
 
----
+- The first run, on 8 December 2026, made 15 to 27 frames a second.
+- In a run of 22 minutes, the game held 30 for about 70 % of the time.
+- A drive does not hold 60 yet. That is the open work.
 
-## Settings
+## The settings that we use
 
-### The launcher
+Set these on a PC with an 8 GB card. The first group is in the game (press **F10**).
 
-| Tab | What it holds |
+| Setting in F10 | Value | Why |
+|---|---|---|
+| Resolution | 1920x1080 | |
+| Upscaler | DLSS, performance mode | The card draws 960x544, and the upscaler makes the full picture. Use FSR or XeSS on other cards. |
+| Frame generation | 2x | Shows two pictures for each frame of the game. DLSS frame generation needs an RTX 4000 card or newer. FSR and XeSS work on other cards. |
+| Reflex | Boost | Lowers the input lag. NVIDIA only. |
+| Texture detail | 1 level down | Keeps the textures inside 8 GB. |
+| Ray tracing options | Low or off | |
+| Global illumination | Medium | Low can flicker in dark places. |
+
+The second group is in `options.ini`, in the folder of the release package. simone reads it at the start.
+
+| Key in `options.ini` | Value | Why |
+|---|---|---|
+| `frame_cap` | `25-30` | The game runs at an even 25, and goes to 30 when the scene is light enough. Even frames look smoother than a rate that jumps. |
+| `defer_record` | `stream` | Spreads the draw work over more processor cores. |
+| `perf_set` | `combined` | Turns on a set of shorter paths for the draw work. |
+| `stream_adapt` | `on` | Gives the textures more card memory while the card has room. |
+| `pipeline_wait` | `8` | A new shader holds a frame for 8 ms at most. |
+| `lod_scale` | `0.5` | Far objects lose detail earlier. |
+| `ped_density`, `vehicle_density` | `0.25` | Fewer people and vehicles. If a mission needs them, set `1`. |
+| `cpu_reserve` | `1` | Keeps one processor free for Windows. If you run nothing else, set `0`. |
+
+The Series S mode also uses simpler models for vehicles far away. The start script `bin\launch.ps1` sets this (`vehicle_lod_bias=-0.5`).
+
+Start the Series S mode with `series-s.cmd`. The Series X mode needs 12 GB of card memory.
+
+## How we got there
+
+Settings alone were not enough. These changes in the code did the most. We measured each one on the test PC.
+
+| Change | Result |
 |---|---|
-| **Start** | The folder with your files, the recommended settings, the console, the language |
-| **Graphics** | Resolution (ultrawide too), display, frame rate cap, upscaler, frame generation, low latency, detail |
-| **Controls** | Mouse and keyboard, button prompts (key caps, PlayStation, Xbox), your keys |
-| **Problems** | One fix for each symptom, the expert settings, and one button that sets all values back to the defaults |
+| The draw commands of the game are noted, and a pool of threads sends them to the card | A heavy frame fell from about 71 ms to 56.7 ms |
+| Shorter paths for descriptors, waits and uploads | 4.3 ms less for each frame (8 %) |
+| A build for modern processors (AVX2, link-time optimization) | 46.3 ms to 43.6 ms |
+| Only the changed blocks of a buffer go to the card | About 91 % less data sent |
+| The texture memory grows while the card has room | Refused texture requests fell from millions a minute to 0 |
+| Background jobs of the game no longer push in front of the frame | About 1 ms less for each frame |
+| Fewer people, fewer vehicles and less far detail (settings) | Processor load from about 7.8 to 6.2 cores |
 
-Each setting has a short text that tells what it does. The launcher hides the options that have no effect on your card.
+Some ideas failed. The [development guide](docs/Development_Guide.md) records them too, with the numbers and the reasons.
 
-### Upscalers and frame generation
+## Your PC
 
-- Upscalers: NVIDIA DLSS, AMD FSR and Intel XeSS.
-- Frame generation: DLSS (NVIDIA RTX 4000 and newer), FSR and XeSS. Frame generation needs an upscaler.
-- NVIDIA Reflex and AMD Anti-Lag 2 lower the input lag.
-
-Frame generation doubles the frames that you see. It does not make the game react faster. For 60 frames a second with 2x frame generation, the game itself must make 30.
-
-### options.ini
-
-`options.ini` in the package folder holds the settings that apply at the start: the frame rate cap, the stream budget for 8 GB cards, the CPU cores, the pipeline wait and the crash fixes. Each line has a comment that tells what it does. `docs/environment-variables.md` lists every `SIMONE_*` switch that these settings set.
-
-### Lower the load on your PC
-
-These settings lower the processor load and make the frame times more even. They do not raise the frame rate. Set them in `options.ini` in the package folder. Without the package, set the switches. `docs/environment-variables.md` has the full text for each switch.
-
-| Key in `options.ini` | Example | Switch | What it does |
-|---|---|---|---|
-| `frame_cap` | `20` | `SIMONE_FRAME_CAP`, `SIMONE_EVEN_PACING` | A frame cap of simone (15 to 60) with even frame times. The processor and the card rest between frames. With 2x frame generation you see two times this number. |
-| `cpu_reserve` | `1` | `SIMONE_CPU_RESERVE` | Leaves this many processor cores to Windows and other programs. |
-| `keep_resident` | `on` (default) | `SIMONE_KEEP_RESIDENT` | Keeps the memory of the game in RAM when its window loses the focus. |
-| `lod_scale` | `0.5` | `SIMONE_LOD_SCALE` | Distance scale of object detail. Below 1, detail shows later at a distance. |
-| `ped_density` | `0.25` | `SIMONE_PED_DENSITY` | People that the game puts in the world by itself (0 to 1). |
-| `vehicle_density` | `0.25` | `SIMONE_VEHICLE_DENSITY` | Vehicles that the game puts in the world by itself (0 to 1). |
-| `stream_adapt` | `on` (default) | `SIMONE_STREAM_BUDGET_ADAPT` | The stream memory for 8 GB cards grows while the card has room. Fewer textures arrive late. |
-
-On a 6-core processor at a cap of 20, `lod_scale` and the two densities with the example values lowered the load from about 7.8 to about 6.2 processor cores. They did not lower the load of the graphics card. If a mission needs people or traffic and they are missing, set the two densities to `1`.
-
-These changes work without a setting, and each has an off switch in `docs/environment-variables.md`:
-
-- The replay threads and the audio decoder run at a higher priority, so a drive has fewer long frames (`SIMONE_REPLAY_PRIORITY`, `SIMONE_XMA_PRIORITY`).
-- The audio decode runs on threads of simone (`SIMONE_AUDIO_DECODE_THREAD`).
-- The priorities of the game threads have a cap on processors with 12 threads or fewer (`SIMONE_TITLE_PRIORITY_CAP`).
-- The file reads use fewer workers and inflate whole buffers (`SIMONE_DSTORAGE_WORKERS`, `SIMONE_DSTORAGE_INFLATE`).
-- The pipeline cache has one folder for each graphics driver version, so a driver update does not cause stalls in play. The first start after a driver update builds the cache again.
-
----
-
-## Problems
-
-| Symptom | What to do |
+| Part | You need |
 |---|---|
-| Crash while the shaders are built (RX 9000, `amdxc64.dll`) | Set **Problems → Shader wave width → 32**. |
-| Crash after the shader build, or later, with `exit -2005270523` (the graphics card is lost) | Keep **Problems → GPU crash data** on. simone learns from the crash, and the next start avoids it. If the crash comes again, send the logs. |
-| Short stutters while you drive | Set **Problems → Pipeline wait → 8 ms**. |
-| The map or the pause menu stays blue (8 GB cards) | Set `stream_budget = default` in `options.ini`. |
-| FSR frame generation stutters, flickers or shows black frames | Set **Problems → Frame generation pacing → simone**. Turn off the global Anti-Lag of AMD Adrenalin for simone. |
-| "memory allocation of ... bytes failed" | Set the Windows page file to "System managed". |
-| Your saves are gone after an update | Copy both `data\<title id>\saves\` and `data\<title id>\storage\` from the old folder. Do not put an extra folder level between them. Keep a backup first. |
+| Windows | 10 or 11, 64-bit |
+| Processor | 64-bit with AVX2. We test with 6 cores. |
+| Graphics card | Mesh shaders and 8 GB: NVIDIA RTX 2000, AMD RX 6000 or Intel Arc, or newer. GTX 10, RX 5000 and Vega cards do not work. |
+| RAM | 16 GB. simone uses about 11 GB. Let Windows manage the size of the page file. |
+| Disk | About 20 GB free on an SSD for the shader cache |
 
-### Report a bug
+## First start
 
-1. In the launcher, click **Zip logs for a report**. You can also run `bin\simone.exe zip-logs`. simone removes your Windows user name from the logs.
-2. Open an issue in this repository.
-3. Attach the zip. Give your graphics card, driver version, CPU, memory and the console that you play as.
+1. Download the newest zip from the [website](https://getsimone.pages.dev). Unpack it into a new folder.
+2. Open `launcher.cmd` and select the folder with your files.
+3. Click **Use the recommended settings for this PC**, then **Start game**.
+4. Wait. The first start builds the shaders for your card, and this takes 10 to 30 minutes. Later starts are much faster.
+5. Press **F10** and compare your values with the tables above.
 
-> ⚠️ **Do not run commands or scripts from issue comments.** This applies most of all to lines with `iex`, `irm` or `powershell`. Bot accounts post malware as "fixes". Real fixes come in a release.
->
-> Do not download "PC versions" or installers of console games from other sites. Many of them carry malware that steals accounts and passwords. simone contains no game, and the only way to play is with your own files.
+Keys: **F10** opens the settings, **F9** shows the frame rate and the memory, **F6** releases the mouse.
 
----
+To update, unpack the new zip into a new folder and copy your `data\` folder into it. It holds your saves.
 
-## Build from source
+## If something goes wrong
 
-Requirements:
-
-- Windows 10 or Windows 11, 64-bit
-- Visual Studio 2022 C++ build tools
-- The Windows SDK (it supplies `dxc.exe`)
-- rustup. `rust-toolchain.toml` sets the Rust version. rustup installs it at the first build.
-
-Commands:
-
-| Job | Command |
+| You see | Do this |
 |---|---|
-| Release build | `cargo build --release -p simone` |
-| Development build (debug logs, debug switches) | `cargo build --profile diag -p simone --features diagnostics` |
-| Profiling build (Tracy) | `cargo build --profile tracy -p simone --features tracy` |
-| Fast build for your own PC (fat LTO, one codegen unit) | `cargo build --profile fast -p simone` |
-| Tests | `cargo test --workspace` |
-| Lints | `cargo clippy --workspace --all-targets` |
+| Short stops in a drive | Set `pipeline_wait = 8`. Close other programs. |
+| Textures that arrive late | Set `stream_adapt = on` and texture detail to 1 level down. |
+| A grey or blue pause menu | Set `stream_adapt = off` and `stream_budget = default`. |
+| "memory allocation failed" | Let Windows manage the size of the page file. |
+| The graphics card is lost (exit `-2005270523`) | Keep `gpu_debug = on` and start again. If it comes back, send the logs. |
 
-Copy `target\release\simone.exe` into the `bin\` folder of a release package.
+More answers: [crashes and faults](docs/troubleshooting-and-crashes.md), [questions](docs/faq.md), [controls](docs/controls-and-input.md), [all switches](docs/environment-variables.md).
 
-simone reads the BCPack decode tables at run time from the file `bcpack-tables.bin`. The repository does not hold this file, and the exe does not contain it. The release package ships it in its `bin\` folder. A self-built `simone.exe` needs this file beside it. To use another place, set `SIMONE_BCPACK_TABLES` to the path of the file.
+To report a fault, click **Zip logs for a report** in the launcher and attach the zip to an issue. simone removes your Windows user name from it. Results from other PCs with 8 GB cards help us most.
 
-For a faster build on your own PC (target CPU with AVX2, the mimalloc allocator, PGO), read [docs/build-options.md](docs/build-options.md).
+**Never run a command from an issue comment.** Fixes come only in a release.
 
-### Repository map
+## Build it
 
-| Path | What it holds |
-|---|---|
-| `apps/simone` | The command-line front end (`simone.exe`): inspect, census, convert, run, zip-logs |
-| `crates/simone-core` | Shared parts: paths, logs, and the guard that keeps game data out of the source tree |
-| `crates/simone-pe` | Read-only analysis of PE32+ images and COFF import libraries |
-| `crates/simone-loader` | Runs the title's x86-64 image natively. All patches of the image are here. |
-| `crates/simone-hle` | The Xbox system APIs that the title imports |
-| `crates/simone-gpu` | D3D12.X command streams and GPU memory on host D3D12, the upscalers, the overlay, the shader cache |
-| `crates/simone-shader` | Xbox shader containers to host shaders |
-| `crates/simone-formats` | Pure data formats: tiled textures, compressed textures, audio codecs |
-| `crates/simone-pipeline` | Offline conversion of your data, with a cache outside the repository |
-| `crates/simone-game` | All that is specific to one title: hooks, settings, button prompts |
-| `crates/simone-tracy` | Tracy profiler instrumentation |
-| `docs/` | Documents for players and testers |
+You need the Visual Studio 2022 C++ build tools, the Windows SDK and rustup.
 
-### Rules for contributors
+```
+cargo build --release -p simone
+cargo test --workspace
+```
 
-- Do not add game files, game code, game assets, shader caches, crash dumps or logs with game data to the repository. The file `.simone-root` marks the root of the source tree, and simone refuses to write output from your files below it. Do not move, rename or delete that file.
-- Do not change the line endings of the shader sources. The shader cache hashes these files byte for byte.
-- `AGENTS.md` holds all the project rules.
+Put `target\release\simone.exe` into the `bin\` folder of a release package. The file `bcpack-tables.bin` must be beside it. The package has this file, and the repository does not. For the fast build that we use, read [build options](docs/build-options.md).
 
----
+Do you want to change the code? Read [AGENTS.md](AGENTS.md) first. The most important rule: no game file, shader cache or crash dump goes into this repository.
 
-## Licence
+## Licence and origin
 
-Licence: GPL-3.0-or-later, see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+simone is free software under the [GPL-3.0-or-later](LICENSE). It is a modified version of earlier free software. [NOTICE.md](NOTICE.md) names the projects and authors that it builds on.
+
+simone is an unofficial project. No console maker, game developer or publisher supports or approves it.

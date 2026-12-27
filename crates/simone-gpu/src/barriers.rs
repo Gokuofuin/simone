@@ -152,6 +152,7 @@ pub(crate) const GROUP_BUFFER: u32 = 2;
 
 /// `D3D12_BARRIER_GROUP` as the title builds it.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Group {
     kind: u32,
     count: u32,
@@ -983,6 +984,9 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
     record(&list.list7, &[wait.global()], &[]);
+    list.note_effect();
+    crate::order::add(crate::order::WAITS, 1);
+    crate::order::add(crate::order::GLOBALS, 1);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1028,6 +1032,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        // A global barrier with the four values of an earlier one of the
+        // call states nothing more (`crate::order::drop_repeats`).
+        let repeats =
+            if crate::order::dedup() { crate::order::drop_repeats(&mut read.kept) } else { 0 };
+        crate::order::add(crate::order::TITLE_CALLS, 1);
+        crate::order::add(crate::order::REPEATS, u64::from(repeats));
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1066,6 +1076,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             record(&list.list7, &read.kept, &read.textures);
+            list.note_effect();
+            crate::order::add(crate::order::TITLE_HOST, 1);
+            crate::order::add(crate::order::GLOBALS, read.kept.len() as u64);
+            crate::order::add(crate::order::TEXTURES, read.textures.len() as u64);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1076,6 +1090,115 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.twins.clear();
         read.orders_indirect
     })
+}
+
+/// Whether the title's barrier calls `calls` (each its group count and
+/// groups), made one after the other with no command between, go to the
+/// host as one call of all their groups in their order
+/// (`SIMONE_BARRIER_JOIN`, [`title_groups_joined`]). `twin`: whether a title
+/// texture has a colour twin. They do when the one call reads as the calls
+/// read one by one ([`read`]) and nothing of the layer's stands between
+/// them:
+/// - every call has groups, and together no more than [`MOST_GROUPS`]
+///   (a longer call is read as one full barrier);
+/// - no texture has a twin: a twin's copies stand ahead of and behind the
+///   call that names its depth texture ([`Read::twins`]), between the
+///   calls;
+/// - no texture is named by two of the calls: an entry of a later call
+///   may start from the layout an entry of an earlier one leaves, and one
+///   host call would then name a subresource twice where two did not.
+///
+/// Then the entries kept are those of the calls in their order, each
+/// translated by itself ([`side`], [`Read::widen`], [`Read::host_access`]),
+/// the host call has the global barriers of all the calls and then the
+/// texture barriers of all of them where each call had its own first and
+/// then its own, and no work stands between the calls: a global barrier
+/// changes no layout and a texture barrier orders its texture's accesses,
+/// so each entry orders the same work before it against the same work
+/// after it in either form.
+fn joinable(calls: &[(u32, *const u8)], twin: impl Fn(usize) -> bool) -> bool {
+    let mut total = 0u32;
+    let mut named: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for (call, &(count, groups)) in calls.iter().enumerate() {
+        if groups.is_null() || count == 0 {
+            return false;
+        }
+        total = total.saturating_add(count);
+        if total > MOST_GROUPS {
+            return false;
+        }
+        // SAFETY: the title passes `count` groups.
+        let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+        for group in groups {
+            // (A group `read` does not follow is a full barrier in either
+            // form.)
+            let followed =
+                !group.records.is_null() && group.count != 0 && group.count <= MOST_RECORDS;
+            if group.kind != GROUP_TEXTURE || !followed {
+                continue;
+            }
+            let records = group.records.cast::<TextureRecord>();
+            // SAFETY: the group holds `count` texture barriers.
+            let records = unsafe { std::slice::from_raw_parts(records, group.count as usize) };
+            for r in records {
+                // (No resource: not passed in either form.)
+                if r.resource == 0 {
+                    continue;
+                }
+                if twin(r.resource) || *named.entry(r.resource).or_insert(call) != call {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// [`title_groups`] for the title calls `calls` (each its group count and
+/// groups) that follow each other on `list` with no command between
+/// (`crate::list`'s replay, `SIMONE_BARRIER_JOIN`): as one call of all
+/// their groups where that gives the host the same ([`joinable`]), else
+/// one by one. Whether an entry orders execute-indirect after it.
+pub(crate) fn title_groups_joined(list: &HostList, calls: &[(u32, *const u8)]) -> bool {
+    let twin = |resource: usize| {
+        let side = crate::resource::host_side(resource as crate::object::This);
+        side.is_some_and(|(_, twin)| twin.is_some())
+    };
+    if calls.len() > 1 && joinable(calls, twin) {
+        let mut groups: Vec<Group> = Vec::new();
+        for &(count, at) in calls {
+            // SAFETY: the title passes `count` groups (`joinable` found
+            // none null).
+            let call = unsafe { std::slice::from_raw_parts(at.cast::<Group>(), count as usize) };
+            groups.extend_from_slice(call);
+        }
+        crate::order::add(crate::order::TITLE_CALLS, calls.len() as u64 - 1);
+        crate::order::add(crate::order::JOINED, calls.len() as u64 - 1);
+        return title_groups(list, groups.len() as u32, groups.as_ptr().cast());
+    }
+    let mut orders = false;
+    for &(count, groups) in calls {
+        orders |= title_groups(list, count, groups);
+    }
+    orders
+}
+
+/// The global barrier the probe records in front of a draw (`compute`: a
+/// dispatch): unordered access to unordered access under the sync of the
+/// work, the values of the title's most frequent entry.
+fn probe_global(compute: bool) -> Global {
+    let sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    Global { sync: [sync, sync], access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS] }
+}
+
+/// The probe's ordering point (`crate::order`, `SIMONE_SYNC_PROBE`) on
+/// `list`, in front of a draw (`compute`: a dispatch) about to be recorded:
+/// one more global barrier, which orders more and changes nothing else.
+pub(crate) fn probe_point(list: &HostList, compute: bool) {
+    record(&list.list7, &[probe_global(compute)], &[]);
+    list.note_effect();
+    #[cfg(feature = "diagnostics")]
+    other_barrier(list);
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
@@ -1104,6 +1227,9 @@ pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     record(&list.list7, &[FULL], &[]);
+    list.note_effect();
+    crate::order::add(crate::order::SYNCS, 1);
+    crate::order::add(crate::order::GLOBALS, 1);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -1636,5 +1762,111 @@ mod tests {
         ] {
             assert!(!holds(layout, ACCESS_COPY_SOURCE), "layout {layout} must be bracketed before COPY_SOURCE");
         }
+    }
+
+    fn texture(resource: usize, layout: [u32; 2]) -> TextureRecord {
+        TextureRecord {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            layout,
+            resource,
+            sub: [ALL_SUBRESOURCES, 0, 0, 0, 0, 0],
+            flags: 0,
+            _pad: 0,
+        }
+    }
+
+    fn buffer(resource: usize) -> BufferRecord {
+        BufferRecord {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            resource,
+            offset: 0,
+            size: u64::MAX,
+        }
+    }
+
+    fn textures(records: &[TextureRecord]) -> Group {
+        Group { kind: GROUP_TEXTURE, count: records.len() as u32, records: records.as_ptr().cast() }
+    }
+
+    fn buffers(records: &[BufferRecord]) -> Group {
+        Group { kind: GROUP_BUFFER, count: records.len() as u32, records: records.as_ptr().cast() }
+    }
+
+    fn call(groups: &[Group]) -> (u32, *const u8) {
+        (groups.len() as u32, groups.as_ptr().cast())
+    }
+
+    #[test]
+    fn calls_of_other_textures_and_of_buffers_join() {
+        let a = [texture(0x1000, [3, 6])];
+        let b = [texture(0x2000, [6, 3]), texture(0x3000, [3, 6])];
+        let c = [buffer(0x1000), buffer(0x1000)];
+        let (first, second, third) = ([textures(&a)], [buffers(&c), textures(&b)], [buffers(&c)]);
+        assert!(joinable(&[call(&first), call(&second), call(&third)], |_| false));
+        // (A buffer entry names no texture: the same object in two calls
+        // is no bar.)
+        assert!(joinable(&[call(&third), call(&third)], |_| false));
+    }
+
+    #[test]
+    fn a_texture_named_by_two_calls_does_not_join() {
+        let a = [texture(0x1000, [3, 6])];
+        let b = [texture(0x2000, [6, 3]), texture(0x1000, [6, 3])];
+        let (first, second) = ([textures(&a)], [textures(&b)]);
+        assert!(!joinable(&[call(&first), call(&second)], |_| false));
+        // Twice in one call is the title's own call: no bar.
+        let twice = [texture(0x1000, [3, 6]), texture(0x1000, [6, 3])];
+        let once = [texture(0x2000, [3, 6])];
+        let (one, other) = ([textures(&twice)], [textures(&once)]);
+        assert!(joinable(&[call(&one), call(&other)], |_| false));
+    }
+
+    #[test]
+    fn a_texture_with_a_twin_does_not_join() {
+        let (a, b) = ([texture(0x1000, [4, 3])], [texture(0x2000, [6, 3])]);
+        let (first, second) = ([textures(&a)], [textures(&b)]);
+        assert!(joinable(&[call(&first), call(&second)], |_| false));
+        assert!(!joinable(&[call(&first), call(&second)], |resource| resource == 0x2000));
+    }
+
+    #[test]
+    fn calls_past_the_most_groups_or_with_none_do_not_join() {
+        let c = [buffer(0x1000)];
+        let half: Vec<Group> = (0..MOST_GROUPS / 2).map(|_| buffers(&c)).collect();
+        let one = [buffers(&c)];
+        assert!(joinable(&[call(&half), call(&half)], |_| false));
+        assert!(!joinable(&[call(&half), call(&half), call(&one)], |_| false));
+        assert!(!joinable(&[call(&one), (1, std::ptr::null())], |_| false));
+        assert!(!joinable(&[call(&one), (0, one.as_ptr().cast())], |_| false));
+    }
+
+    #[test]
+    fn groups_the_read_does_not_follow_are_no_bar() {
+        // A group of an unknown kind, of no records or of too many is a full
+        // barrier whether the calls are joined or not: its records are not
+        // looked at.
+        let a = [texture(0x1000, [3, 6])];
+        let unknown = Group { kind: 9, count: 1, records: 8 as *const u8 };
+        let none = Group { kind: GROUP_TEXTURE, count: 0, records: a.as_ptr().cast() };
+        let many =
+            Group { kind: GROUP_TEXTURE, count: MOST_RECORDS + 1, records: a.as_ptr().cast() };
+        let null = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::null() };
+        let (first, second) = ([unknown, none], [many, null]);
+        assert!(joinable(&[call(&first), call(&second)], |_| true));
+    }
+
+    #[test]
+    fn the_probes_barriers_are_ones_a_global_barrier_takes() {
+        for compute in [false, true] {
+            let g = probe_global(compute);
+            assert!(g.known(), "{g:?}");
+            assert!(g.global_takes(), "{g:?}");
+            assert_eq!(g.sync[0], g.sync[1]);
+            assert!(!g.orders_indirect());
+        }
+        assert_eq!(probe_global(false).sync[0], SYNC_ALL_SHADING);
+        assert_eq!(probe_global(true).sync[0], SYNC_COMPUTE_SHADING);
     }
 }

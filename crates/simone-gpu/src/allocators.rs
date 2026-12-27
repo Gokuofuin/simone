@@ -201,10 +201,58 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     true
 }
 
+/// The fewest allocators [`FREE`] had by kind, minute by minute of the world: what no thread
+/// took, which a pause may let go ([`release_free`]). Written with `FREE` locked.
+static LOW: [crate::drivermem::Low; 2] = [const { crate::drivermem::Low::new() }; 2];
+
+/// A minute of the world ended (`crate::drivermem::second`): [`LOW`]'s marks move on.
+pub(crate) fn world_minute() {
+    let free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+    for (low, kept) in LOW.iter().zip(free.iter()) {
+        low.minute(kept.len());
+    }
+}
+
+/// Allocators alive; by kind, the ones reset and free, and of those the ones no thread took in
+/// the last minutes of the world (`crate::drivermem::Low::unused`).
+pub(crate) fn counts() -> (u64, [u32; 2], [Option<u32>; 2]) {
+    let free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+    (
+        COUNTS[ALIVE].load(Relaxed),
+        [DIRECT, COPY].map(|kind| free[kind].len() as u32),
+        [DIRECT, COPY].map(|kind| LOW[kind].unused()),
+    )
+}
+
+/// Lets go of free allocators of `kind`, the ones longest free first ([`take`] takes the one
+/// freed last): as many as `most` says, given how many are free and how many of them no thread
+/// took (asked with [`FREE`] locked), and how many that was. They are released on the calling
+/// thread, with no lock held.
+///
+/// An allocator in `FREE` has no lease out and is taken by no thread, and [`free`] reset it:
+/// no list recorded from it is recording or may still run on the card, which is what D3D12
+/// asks for its release as for its reset. A closed list last recorded from it is opened on
+/// another allocator at its next use ([`open`]).
+pub(crate) fn release_free(kind: usize, most: impl FnOnce(u32, Option<u32>) -> u32) -> u32 {
+    let cold: Vec<Arc<Pooled>> = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let len = free[kind].len();
+        let n = (most(len as u32, LOW[kind].unused()) as usize).min(len);
+        LOW[kind].released(n as u32);
+        free[kind].drain(..n).collect()
+    };
+    cold.len() as u32
+}
+
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let kept = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = free[kind].pop();
+        LOW[kind].taken(free[kind].len());
+        kept
+    };
     let pooled = match kept {
         Some(p) => p,
         None => {

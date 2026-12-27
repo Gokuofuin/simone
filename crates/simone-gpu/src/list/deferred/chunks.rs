@@ -79,7 +79,8 @@ enum Argument {
     Table,
     /// A root view: its address and the size the setter stored.
     View(u64, u64),
-    Constants(Vec<u32>),
+    /// Root constants: the words are the slot's [`Slot::words`].
+    Constants,
 }
 
 /// A root parameter: the table last bound there, with the fill's layout (the
@@ -88,15 +89,22 @@ enum Argument {
 struct Slot {
     table: Option<(u64, u64)>,
     argument: Argument,
+    /// The words of [`Argument::Constants`]. Read only while the argument is
+    /// that, and emptied when it becomes that. The room is kept.
+    words: Vec<u32>,
 }
 
 /// The targets set last: the handles, the depth handle and the views they
 /// named when they were set (one for each handle, then the depth view's).
+#[derive(Default)]
 struct Targets {
     handles: Vec<u64>,
     depth: u64,
     records: Vec<Option<RtvRecord>>,
 }
+
+/// The upload blocks a carry keeps room for between recordings.
+const KEEP_UPLOADS: usize = 1024;
 
 /// What the state holds after the commands seen so far. It owns what it
 /// keeps (no word of a stream's arena), so that it can start the next stream
@@ -105,7 +113,9 @@ struct Targets {
 pub(super) struct Carry {
     scope: Option<Cmd>,
     phase: Option<Cmd>,
-    heaps: Option<Vec<usize>>,
+    /// The heaps, if `heaps_set` says that a call set them.
+    heaps: Vec<usize>,
+    heaps_set: bool,
     pipeline: Option<usize>,
     quad: Option<u64>,
     topology: Option<u32>,
@@ -115,7 +125,9 @@ pub(super) struct Carry {
     stencil: Option<u32>,
     depth_bounds: Option<(f32, f32)>,
     index: Option<IndexView>,
-    targets: Option<Targets>,
+    /// The targets, if `targets_set` says that a call set them.
+    targets: Targets,
+    targets_set: bool,
     vertex: [Option<VertexView>; 32],
     /// Graphics, compute.
     slots: [Vec<Slot>; 2],
@@ -130,7 +142,8 @@ impl Carry {
         Carry {
             scope: None,
             phase: None,
-            heaps: None,
+            heaps: Vec::new(),
+            heaps_set: false,
             pipeline: None,
             quad: None,
             topology: None,
@@ -140,12 +153,59 @@ impl Carry {
             stencil: None,
             depth_bounds: None,
             index: None,
-            targets: None,
+            targets: Targets::default(),
+            targets_set: false,
             vertex: [None; 32],
             slots: [Vec::new(), Vec::new()],
             uploads: Vec::new(),
             open: Vec::new(),
         }
+    }
+
+    /// Makes it give what a new one gives, with the room of its vectors kept
+    /// (`SIMONE_CARRY_KEPT`). (Named field by field, so that a new field
+    /// cannot be forgotten.)
+    pub(super) fn clear(&mut self) {
+        let Carry {
+            scope,
+            phase,
+            heaps,
+            heaps_set,
+            pipeline,
+            quad,
+            topology,
+            viewports,
+            scissors,
+            blend,
+            stencil,
+            depth_bounds,
+            index,
+            targets,
+            targets_set,
+            vertex,
+            slots,
+            uploads,
+            open,
+        } = self;
+        (*scope, *phase, *pipeline, *quad) = (None, None, None, None);
+        (*topology, *blend, *stencil, *depth_bounds, *index) = (None, None, None, None, None);
+        (*heaps_set, *targets_set) = (false, false);
+        heaps.clear();
+        viewports.clear();
+        scissors.clear();
+        targets.handles.clear();
+        targets.records.clear();
+        targets.depth = 0;
+        *vertex = [None; 32];
+        // (A slot with no table and no argument puts nothing in a prefix, as
+        // a slot that is not there.)
+        for slot in slots.iter_mut().flatten() {
+            slot.table = None;
+            slot.argument = Argument::None;
+        }
+        uploads.clear();
+        uploads.shrink_to(KEEP_UPLOADS);
+        open.clear();
     }
 
     /// Whether a query is begun and not ended.
@@ -166,7 +226,12 @@ impl Carry {
         match cmd {
             Cmd::Scope(_) => self.scope = Some(cmd),
             Cmd::Phase(_) => self.phase = Some(cmd),
-            Cmd::Heaps { n, at } => self.heaps = Some(stream.get::<usize>(at, n as usize).to_vec()),
+            Cmd::Heaps { n, at } => {
+                self.heaps.clear();
+                self.heaps
+                    .extend_from_slice(stream.get::<usize>(at, n as usize));
+                self.heaps_set = true;
+            }
             Cmd::Pipeline(pipeline) => {
                 self.pipeline = Some(pipeline);
                 self.quad = None;
@@ -174,10 +239,14 @@ impl Carry {
             Cmd::QuadMask(mask) => self.quad = Some(mask),
             Cmd::Topology(topology) => self.topology = Some(topology),
             Cmd::Viewports { n, at } => {
-                self.viewports = stream.get::<D3D12_VIEWPORT>(at, n as usize).to_vec();
+                self.viewports.clear();
+                self.viewports
+                    .extend_from_slice(stream.get::<D3D12_VIEWPORT>(at, n as usize));
             }
             Cmd::Scissors { n, at } => {
-                self.scissors = stream.get::<RECT>(at, n as usize).to_vec();
+                self.scissors.clear();
+                self.scissors
+                    .extend_from_slice(stream.get::<RECT>(at, n as usize));
             }
             Cmd::BlendFactor { at } => {
                 self.blend = at.map(|at| stream.get::<[f32; 4]>(at, 1)[0]);
@@ -194,11 +263,14 @@ impl Carry {
                 records,
             } => {
                 let records = &stream.records[records as usize..=records as usize + n as usize];
-                self.targets = Some(Targets {
-                    handles: stream.get::<u64>(at, n as usize).to_vec(),
-                    depth,
-                    records: records.to_vec(),
-                });
+                self.targets.handles.clear();
+                self.targets
+                    .handles
+                    .extend_from_slice(stream.get::<u64>(at, n as usize));
+                self.targets.depth = depth;
+                self.targets.records.clear();
+                self.targets.records.extend_from_slice(records);
+                self.targets_set = true;
             }
             Cmd::VertexBuffers { start, n, at } => {
                 let views = stream.get::<VertexView>(at, n as usize);
@@ -243,16 +315,15 @@ impl Carry {
             } => {
                 let values = stream.get::<u32>(at, n as usize);
                 let at = self.slot(compute, slot);
-                if !matches!(at.argument, Argument::Constants(_)) {
-                    at.argument = Argument::Constants(Vec::new());
+                if !matches!(at.argument, Argument::Constants) {
+                    at.words.clear();
+                    at.argument = Argument::Constants;
                 }
-                if let Argument::Constants(words) = &mut at.argument {
-                    let end = offset as usize + values.len();
-                    if words.len() < end {
-                        words.resize(end, 0);
-                    }
-                    words[offset as usize..end].copy_from_slice(values);
+                let end = offset as usize + values.len();
+                if at.words.len() < end {
+                    at.words.resize(end, 0);
                 }
+                at.words[offset as usize..end].copy_from_slice(values);
             }
             Cmd::UploadBlock { at, len } => {
                 if len > 0 {
@@ -277,15 +348,21 @@ impl Carry {
     /// commands came from holds them.)
     pub(super) fn prefix(&self, stream: &mut Stream, pin: bool) -> Vec<Cmd> {
         let mut out: Vec<Cmd> = Vec::new();
+        self.prefix_into(stream, pin, &mut out);
+        out
+    }
+
+    /// [`Carry::prefix`], the commands added to `out`.
+    pub(super) fn prefix_into(&self, stream: &mut Stream, pin: bool, out: &mut Vec<Cmd>) {
         out.extend(self.scope);
         out.extend(self.phase);
-        if let Some(heaps) = &self.heaps {
-            let at = stream.put(heaps);
-            for &heap in heaps.iter().filter(|_| pin) {
+        if self.heaps_set {
+            let at = stream.put(&self.heaps);
+            for &heap in self.heaps.iter().filter(|_| pin) {
                 stream.pin(heap as This);
             }
             out.push(Cmd::Heaps {
-                n: heaps.len() as u32,
+                n: self.heaps.len() as u32,
                 at,
             });
         }
@@ -314,13 +391,14 @@ impl Carry {
                         address: *address,
                         size: *size,
                     }),
-                    Argument::Constants(words) => {
-                        let at = stream.put(words);
+                    Argument::Constants => {
+                        let n = at.words.len() as u32;
+                        let at = stream.put(&at.words);
                         out.push(Cmd::Constants {
                             compute,
                             slot,
                             offset: 0,
-                            n: words.len() as u32,
+                            n,
                             at,
                         });
                     }
@@ -342,12 +420,19 @@ impl Carry {
             let end = (start..self.vertex.len())
                 .find(|&i| self.vertex[i].is_none())
                 .unwrap_or(self.vertex.len());
-            let views: Vec<VertexView> =
-                self.vertex[start..end].iter().flatten().copied().collect();
-            let at = stream.put(&views);
+            // (All slots of the run hold a view.)
+            let mut views = [VertexView::default(); 32];
+            let n = end - start;
+            for (to, view) in views
+                .iter_mut()
+                .zip(self.vertex[start..end].iter().flatten())
+            {
+                *to = *view;
+            }
+            let at = stream.put(&views[..n]);
             out.push(Cmd::VertexBuffers {
                 start: start as u32,
-                n: views.len() as u32,
+                n: n as u32,
                 at,
             });
             start = end;
@@ -358,7 +443,8 @@ impl Carry {
                 .map(|&(at, len)| Cmd::UploadBlock { at, len }),
         );
         out.extend(self.topology.map(Cmd::Topology));
-        if let Some(targets) = &self.targets {
+        if self.targets_set {
+            let targets = &self.targets;
             let at = stream.put(&targets.handles);
             let records = stream.records.len() as u32;
             stream.records.extend_from_slice(&targets.records);
@@ -392,7 +478,6 @@ impl Carry {
             self.depth_bounds
                 .map(|(min, max)| Cmd::DepthBounds { min, max }),
         );
-        out
     }
 }
 
@@ -854,6 +939,148 @@ mod tests {
         assert_eq!(draws(&plain, &a), draws(&hooked, &b));
         for pair in b.windows(2) {
             assert!(is_draw(&hooked.cmds[pair[0].to - 1]));
+        }
+    }
+
+    /// A recording with the kinds of state that [`recording`] does not set:
+    /// heaps, targets, a blend factor, depth bounds and an open query.
+    fn more_state() -> Stream {
+        let mut s = recording();
+        let at = s.put(&[0x11usize, 0x22]);
+        s.cmds.push(Cmd::Heaps { n: 2, at });
+        let at = s.put(&[0x61u64, 0x62]);
+        let records = s.records.len() as u32;
+        s.records.extend([None; 3]);
+        s.cmds.push(Cmd::Targets {
+            n: 2,
+            at,
+            depth: 0x63,
+            records,
+        });
+        let at = s.put_one([1.0f32, 2.0, 3.0, 4.0]);
+        s.cmds.push(Cmd::BlendFactor { at: Some(at) });
+        s.cmds.push(Cmd::DepthBounds {
+            min: 0.25,
+            max: 0.75,
+        });
+        s.cmds.push(Cmd::BeginQuery {
+            heap: 8,
+            kind: 0,
+            index: 0,
+        });
+        s
+    }
+
+    /// A short recording over slots that [`more_state`] used, with other
+    /// kinds of argument.
+    fn other_state() -> Stream {
+        let mut s = Stream::default();
+        let at = s.put(&[5u32]);
+        s.cmds.push(Cmd::Constants {
+            compute: false,
+            slot: 2,
+            offset: 1,
+            n: 1,
+            at,
+        });
+        s.cmds.push(Cmd::View {
+            compute: false,
+            slot: 0,
+            address: 0x900,
+            size: 8,
+        });
+        s.cmds.push(Cmd::Table {
+            compute: false,
+            slot: 3,
+            handle: 0x5000,
+            layout: 0,
+        });
+        s
+    }
+
+    /// What `carry` sets a chunk up with.
+    fn set_up(carry: &Carry) -> (String, Vec<u64>, usize, bool) {
+        let mut s = Stream::default();
+        let cmds = carry.prefix(&mut s, false);
+        (
+            format!("{cmds:?}"),
+            s.words.clone(),
+            s.records.len(),
+            carry.query_open(),
+        )
+    }
+
+    #[test]
+    fn a_cleared_carry_gives_what_a_new_one_gives() {
+        let note_all = |carry: &mut Carry, s: &Stream| {
+            for &cmd in &s.cmds {
+                carry.note(s, cmd);
+            }
+        };
+        let mut used = Carry::new();
+        note_all(&mut used, &more_state());
+        assert_ne!(set_up(&used), set_up(&Carry::new()));
+        used.clear();
+        assert_eq!(set_up(&used), set_up(&Carry::new()));
+        // The next recordings give the same as on a new one, each after the
+        // other.
+        for s in [other_state(), more_state(), recording(), other_state()] {
+            let mut new = Carry::new();
+            note_all(&mut new, &s);
+            note_all(&mut used, &s);
+            assert_eq!(set_up(&used), set_up(&new));
+            used.clear();
+        }
+    }
+
+    /// A measurement, not a check: the time to note one recording, with a new
+    /// carry for it and with a cleared one. Run by hand:
+    /// `cargo test --profile fast -p simone-gpu --lib -- --ignored --nocapture measure_the_carry`.
+    #[test]
+    #[ignore = "a measurement: run by hand with --ignored --nocapture"]
+    fn measure_the_carry_of_a_recording() {
+        const TIMES: u32 = 100_000;
+        let s = recording();
+        let time = |kept: bool| {
+            let mut one: Option<Box<Carry>> = None;
+            let began = std::time::Instant::now();
+            for _ in 0..TIMES {
+                if !kept {
+                    one = None;
+                }
+                let one = one.get_or_insert_with(|| Box::new(Carry::new()));
+                if kept {
+                    one.clear();
+                }
+                for &cmd in &s.cmds {
+                    one.note(std::hint::black_box(&s), cmd);
+                }
+            }
+            began.elapsed().as_nanos() as f64 / f64::from(TIMES)
+        };
+        println!(
+            "carry: one recording of {} commands: {:.0} ns with a new carry (SIMONE_CARRY_KEPT=0), {:.0} ns with a kept one",
+            s.cmds.len(),
+            time(false),
+            time(true)
+        );
+    }
+
+    #[test]
+    fn a_flow_that_is_reset_starts_from_nothing() {
+        use super::super::Flow;
+        let mut flow = Flow::default();
+        let mut s = more_state();
+        flow.observe(&mut s, 0, 1_000);
+        flow.reset();
+        assert_eq!(
+            (flow.since, flow.all, flow.prefix_len, flow.chunks),
+            (0, 0, 0, 0)
+        );
+        assert!(flow.group.is_none());
+        assert_eq!(flow.carry.is_some(), crate::perf_flags::carry_kept());
+        if let Some(carry) = &flow.carry {
+            assert_eq!(set_up(carry), set_up(&Carry::new()));
         }
     }
 

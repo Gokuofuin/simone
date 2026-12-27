@@ -516,7 +516,10 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
-    pub(crate) pso: ID3D12PipelineState,
+    /// The host's own object, which can be let go and made again from its blob while the
+    /// rest of this stays (`super::release`). Lists and the draw state know the pipeline by
+    /// the slot's number, not by the object's address.
+    pub(crate) pso: super::release::Slot<ID3D12PipelineState>,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
@@ -527,8 +530,9 @@ pub(crate) struct HostPipeline {
     /// (`simone_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
-    /// Its shaders, for reports of slow submissions.
-    pub(crate) name: String,
+    /// Its shaders, for reports of slow submissions (shared: each list
+    /// that binds the pipeline notes it, `crate::host::HostList`).
+    pub(crate) name: std::sync::Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -802,10 +806,11 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
-                pso,
+                // (A compute pipeline's object is never let go, `super::make::let_go`.)
+                pso: super::release::Slot::fixed(pso),
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -864,10 +869,10 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
-                pso,
+                pso: super::release::Slot::new(pso),
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
@@ -993,10 +998,10 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
-            pso,
+            pso: super::release::Slot::new(pso),
             root,
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: format!("{shaders:?}").into(),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),

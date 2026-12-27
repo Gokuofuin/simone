@@ -1292,6 +1292,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             starved: base + p.starved,
             peak: base + p.peak,
             categories: base + p.categories,
+            category_use: base + p.category_use,
         },
         simone_hle::modules::dstorage::destination_in_flight,
         budget,
@@ -2623,6 +2624,8 @@ extern "system" fn mip_eligible(class: u64, slot: u64, job: u64, target: u64, fo
 }
 
 /// In place of `tex_stream_budget_lower_caps(&saved, shortfall, lo, hi)`.
+/// The streamed memory pool's minute line and a pause's lines say its
+/// calls too (`simone_gpu::pager::fit`).
 #[cfg(feature = "diagnostics")]
 extern "system" fn mip_lower_caps(saved: u64, shortfall: u64, lo: u64, hi: u64) -> u64 {
     // SAFETY: the function as it was (`mip_counts`).
@@ -2636,7 +2639,9 @@ extern "system" fn mip_lower_caps(saved: u64, shortfall: u64, lo: u64, hi: u64) 
     };
     let before = read();
     let result = original(saved, shortfall, lo, hi);
-    simone_hle::texevents::mips::lowered(shortfall as i64, read().wrapping_sub(before));
+    let delta = read().wrapping_sub(before);
+    simone_hle::texevents::mips::lowered(shortfall as i64, delta);
+    simone_hle::pager::fit((shortfall as i64).unsigned_abs(), delta.unsigned_abs());
     result
 }
 
@@ -2725,7 +2730,13 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { simone_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MIP_COUNTS[i]) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (mip counts)", f.rva),
+            Ok(()) => {
+                // Slot 2 is the fit's lowering of caps: the pool's lines count it from now on.
+                if i == 2 {
+                    simone_hle::pager::fit_hooked();
+                }
+                tracing::debug!("hook: {name} at title+{:#x} (mip counts)", f.rva)
+            }
             Err(e) => tracing::debug!("hook: {name} at title+{:#x} not placed: {e} (mip counts)", f.rva),
         }
     }

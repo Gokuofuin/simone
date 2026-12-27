@@ -138,6 +138,10 @@ pub(crate) fn call(what: Call) -> Timed {
         Call::Present => crate::cpusample::note_thread(crate::cpusample::KIND_PRESENT),
         _ => {}
     }
+    // (The thread groups, `SIMONE_THREAD_STATS`: the submitting thread.)
+    if matches!(what, Call::Execute | Call::Present) {
+        crate::threadgroups::submitting();
+    }
     // (The frame trace, `SIMONE_FRAME_TRACE`, takes the same times by frame.)
     let times = crate::cardzones::times();
     if !(times || crate::frametrace::on()) || INSIDE.replace(true) {

@@ -277,6 +277,12 @@ impl OnList {
         self.marks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether the list took no timestamp since its reset: its close
+    /// records none and no read-back of them ([`close`]).
+    pub(crate) fn unmarked(&self) -> bool {
+        self.marks().marks.is_empty()
+    }
+
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
         if !on() {
@@ -848,22 +854,25 @@ const BETWEEN: &str = "between lists";
 /// Work the host sends to the graphics queue that no list's timestamps
 /// cover (`UNTIMED_`): the relay's fetch of card copies' pieces, the
 /// fetch of a submission waited for at once, a mip level read back, frame
-/// generation's lists, tile mappings (`UpdateTileMappings`), and the swap
-/// chain's `Present`. It runs where the queue's timed lists are not, so it
-/// is part of the time [`between`] reports.
+/// generation's lists, tile mappings (`UpdateTileMappings`), the swap
+/// chain's `Present`, and a buffer object's copy read back
+/// (`SIMONE_UPLOAD_BLOCKS=check`). It runs where the queue's timed lists
+/// are not, so it is part of the time [`between`] reports.
 pub(crate) const UNTIMED_RELAY_FETCH: usize = 0;
 pub(crate) const UNTIMED_CARD_BACK: usize = 1;
 pub(crate) const UNTIMED_MIP_READ: usize = 2;
 pub(crate) const UNTIMED_FRAME_GENERATION: usize = 3;
 pub(crate) const UNTIMED_TILE_MAPPINGS: usize = 4;
 pub(crate) const UNTIMED_PRESENT: usize = 5;
-const UNTIMED_NAMES: [&str; 6] = [
+pub(crate) const UNTIMED_UPLOAD_CHECK: usize = 6;
+const UNTIMED_NAMES: [&str; 7] = [
     "the relay's fetch of card copies",
     "the fetch of a submission waited for at once",
     "a mip level read back",
     "frame generation's lists",
     "tile mapping updates",
     "swap chain presents",
+    "a buffer object's copy read back",
 ];
 
 /// The sends of each `UNTIMED_` kind since the last report.

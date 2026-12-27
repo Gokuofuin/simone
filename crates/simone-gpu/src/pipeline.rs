@@ -598,6 +598,12 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// The title's host pipelines alive now (kept to the end of the run): graphics, of them the
+/// ones kept by the list of earlier runs' draws, and compute (`make::kept`).
+pub(crate) fn kept_alive() -> [u64; 3] {
+    make::kept()
+}
+
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.
@@ -950,6 +956,7 @@ mod blobs;
 mod created;
 pub(crate) mod host;
 mod make;
+pub(crate) mod release;
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations

@@ -200,6 +200,12 @@ impl OnList {
     pub(crate) fn open(&self) -> bool {
         self.open.load(Ordering::Relaxed)
     }
+    /// Whether no query of the title's was recorded into the list since its
+    /// reset and none is open on it (then [`close`] records nothing).
+    pub(crate) fn unused(&self) -> bool {
+        let q = self.state();
+        q.used == 0 && q.open.is_empty()
+    }
     /// The list's steps name `answers` (a resolve's): held until its reset.
     pub(crate) fn hold(&self, answers: Arc<Answers>) {
         self.state().hold(&answers);

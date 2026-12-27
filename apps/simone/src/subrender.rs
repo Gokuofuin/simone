@@ -645,6 +645,13 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
         return;
     };
+    // The title's recording threads are known by the flag byte of their TLS
+    // block, whatever their count (`simone_gpu::threadgroups`, for
+    // `SIMONE_THREAD_STATS` and `SIMONE_RECORD_PRIORITY`).
+    if let Some(tls) = simone_loader::title_tls_index() {
+        simone_loader::replay_bytes(tls, s.flag_at, s.index_at);
+        simone_gpu::threadgroups::on_record_test(simone_loader::recording_thread);
+    }
     // Eight at most: a recording thread's context takes a bit of a byte.
     let Some(threads) = asked((BUILT + s.added.len().min(simone_loader::MAX_ADDED)).min(8)) else { return };
     let added = &s.added[..threads - BUILT];

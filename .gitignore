@@ -1,6 +1,6 @@
 /target
 **/*.rs.bk
-
+.env
 
 # Local agent rules, never in the repository
 AGENTS.local.md

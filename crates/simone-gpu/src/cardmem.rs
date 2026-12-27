@@ -498,6 +498,9 @@ fn pools_text(on_card: &[(Pool, u64)], free: u64, used: u64) -> String {
 /// (`crate::mips::kept_now`).
 pub(crate) fn second() {
     ballast();
+    // The heaps held past the target, looked at (`crate::texheap`, "Heaps
+    // that go and come"): nothing while none is held.
+    crate::texheap::second();
     let f = figures();
     if f.is_some_and(|f| f.used > f.target()) {
         OVER_SECONDS.fetch_add(1, Relaxed);
@@ -523,6 +526,10 @@ pub(crate) fn second() {
         "{}",
         pools_text(&a.largest(card), a.free[card as usize], f.used)
     );
+    // The heaps' line and the mover's.
+    for line in crate::texheap::minute_lines().into_iter().flatten() {
+        tracing::info!("{line}");
+    }
 }
 
 /// The budget's part of the account's line (`crate::hostmem` `line`), with
@@ -539,7 +546,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block()),
             mb(all.saturating_sub(pooled))
         )
     });

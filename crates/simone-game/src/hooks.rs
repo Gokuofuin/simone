@@ -724,6 +724,10 @@ pub struct StreamPager {
     /// `g_mem_stream_category_budgets`: ten budgets of eight bytes each,
     /// set with the pool's by `xmem_set_stream_budgets`.
     pub categories: usize,
+    /// The use of each streaming category: ten counts of eight bytes each,
+    /// which the title compares with the budgets above (its one reader of
+    /// them, a getter of three instructions as the budgets' is).
+    pub category_use: usize,
     /// `g_mem_pager_window_A_prereserved` and
     /// `g_mem_pager_window_size_prereserved`: the windows the boot reserved
     /// (`xmem_init_memtype_heaps`), whose size overrides the init's argument.
@@ -1691,6 +1695,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         starved: 0x98D_26D0,
         peak: 0x75D_DB98,
         categories: 0x98D_26E0,
+        category_use: 0x9C3_E120,
         prereserved: 0x71B_F970,
         prereserved_size: 0x71B_F980,
         window_a: 0x9E1_DAC0,

@@ -409,6 +409,27 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
+    // Diagnostics: where each member lies, for working out offline which
+    // host copies overlap (the title's object, its title memory, its host
+    // range).
+    #[cfg(feature = "diagnostics")]
+    for (i, o) in ones.iter().enumerate() {
+        let (object, end) = members.get(&o.address).map_or((0, o.address), |m| (m.object, m.end));
+        tracing::debug!(
+            "alias pool place: object {object:#x} title {:#x}+{:#x} host heap {} offset {:#x}+{:#x} {}x{}x{} mips {} f{} flags {:#x}",
+            o.address,
+            end - o.address,
+            o.heap,
+            offsets[i],
+            o.size,
+            o.desc.Width,
+            o.desc.Height,
+            o.desc.DepthOrArraySize,
+            o.desc.MipLevels,
+            o.desc.Format.0,
+            o.desc.Flags.0,
+        );
+    }
     let own: u64 = ones.iter().map(|o| o.size).sum();
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
     LAST[0].store(ones.len() as u64, Relaxed);

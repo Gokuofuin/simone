@@ -188,6 +188,7 @@ pub(crate) fn open(dir: PathBuf) {
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
         .spawn(move || {
+            simone_gpu::threadgroups::enter(simone_gpu::threadgroups::Group::Storage);
             let Some(store) = STORE.get() else { return };
             match load(store, &dir) {
                 Ok(files) => {

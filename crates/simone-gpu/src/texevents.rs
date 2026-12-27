@@ -430,9 +430,10 @@ pub(crate) struct Hosted {
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
     title: [u32; 14],
-    /// The texture and its bytes on the card, once made; `None` inside:
-    /// the host had no memory for it.
-    made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// The texture, its bytes on the card and where it lies in the heaps'
+    /// account (`crate::texheap::took`), once made; `None` inside: the host
+    /// had no memory for it.
+    made: OnceLock<Option<(ID3D12Resource, u64, Option<crate::texheap::Place>)>>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -548,6 +549,17 @@ impl Hosted {
         self.rest
     }
 
+    /// Whose it is, for the heaps' account (`crate::texheap`): a loaded
+    /// handle's is the one of a handle that rests as a copy source too
+    /// ([`Hosted::for_loaded`]).
+    fn of(&self) -> crate::texheap::Of {
+        match self.kind {
+            MIP_HANDLE if self.rest == SHADER_READ => crate::texheap::Of::Handle,
+            MIP_HANDLE => crate::texheap::Of::Loaded,
+            _ => crate::texheap::Of::Placed,
+        }
+    }
+
     /// The host's description of it.
     pub(crate) fn desc(&self) -> &D3D12_RESOURCE_DESC {
         &self.desc
@@ -574,6 +586,21 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+        self.texture_made(by, true)
+    }
+
+    /// [`Hosted::texture`] for a texture that takes the place of another to
+    /// empty a heap (`crate::mips`, "Moved textures"): made now, by the
+    /// calling thread, in a heap there is, or not at all
+    /// (`crate::texheap::only_in_heaps`). One not made is not counted as one
+    /// the host had no memory for; it stays unmade, and the caller drops it.
+    pub(crate) fn texture_in_heaps(&self) -> Option<&ID3D12Resource> {
+        crate::texheap::only_in_heaps(|| self.texture_made(Maker::Thread, false))
+    }
+
+    /// [`Hosted::texture`]; with `needed`, one the host makes none of is
+    /// counted.
+    fn texture_made(&self, by: Maker, needed: bool) -> Option<&ID3D12Resource> {
         self.made
             .get_or_init(|| {
                 let _zone = simone_tracy::zone!("texture events: a host texture for the placement");
@@ -584,7 +611,9 @@ impl Hosted {
                 });
                 let host = crate::host::host()?;
                 let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
-                    NOT_MADE.fetch_add(1, Relaxed);
+                    if needed {
+                        NOT_MADE.fetch_add(1, Relaxed);
+                    }
                     return None;
                 };
                 // SAFETY: plain queries on a live resource and device.
@@ -612,20 +641,27 @@ impl Hosted {
                 sized[1].fetch_add(bytes, Relaxed);
                 MADE[self.kind].fetch_add(1, Relaxed);
                 MADE_BY[by as usize].fetch_add(1, Relaxed);
-                Some((texture, bytes))
+                let place = crate::texheap::took(&texture, bytes, self.of());
+                Some((texture, bytes, place))
             })
             .as_ref()
-            .map(|(texture, _)| texture)
+            .map(|(texture, ..)| texture)
     }
 
     /// The texture if it was made.
     pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
-        self.made.get()?.as_ref().map(|(texture, _)| texture)
+        self.made.get()?.as_ref().map(|(texture, ..)| texture)
     }
 
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
-        self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
+        self.made.get()?.as_ref().map(|(_, bytes, _)| *bytes)
+    }
+
+    /// Where it lies in the heaps' account, if it was made in a heap of a
+    /// pool's (`crate::texheap::took`).
+    pub(crate) fn place(&self) -> Option<crate::texheap::Place> {
+        self.made.get()?.as_ref().and_then(|(_, _, place)| *place)
     }
 
     /// The host had no memory for it (it never will).
@@ -672,7 +708,12 @@ impl Hosted {
 impl Drop for Hosted {
     fn drop(&mut self) {
         // (One that left before any needed it was never made.)
-        let Some(Some((texture, bytes))) = self.made.take() else { return };
+        let Some(Some((texture, bytes, place))) = self.made.take() else {
+            return;
+        };
+        if let Some(place) = place {
+            crate::texheap::gave(place, bytes, self.of());
+        }
         ALIVE[0].fetch_sub(1, Relaxed);
         ALIVE[1].fetch_sub(bytes, Relaxed);
         let by = &ALIVE_BY[size_class(bytes)];

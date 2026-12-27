@@ -98,19 +98,14 @@ thread_local! {
     };
 }
 
-/// The pixel shaders of the title's decoration bake (the title:
-/// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
-/// frame listings print it. They draw into a 256x256 corner of 2048x2048
-/// targets and name no texture in a table.
-pub(crate) const BAKE_PIXEL_SHADERS: [&str; 12] = [
-    // PS_BakeDecorations_*
-    "c0a7fe77b1862e10",
-    "0d1575a396dfe513",
-    "b7cfd8dda91ebb6b",
-    "280967ad158cee0b",
-    // PS_DecorationBlend_* (one-time character decoration passes, #335)
-    "fcee612943c008e0",
-    "d126bcae5d5d8d26",
+/// Pixel shaders the title draws with once and not again in a later frame,
+/// by the first 16 hex digits of their hash as the frame listings print it:
+/// a draw dropped while its pipeline is being made is lost for good
+/// (`pipeline::make::Pending::lasting`). Only those the title's name does
+/// not tell: its decoration passes (`PS_BakeDecorations_*`,
+/// `PS_DecorationBlend_*`, hundreds of permutations) are known by their
+/// names (`pipeline::make::draws_once`).
+pub(crate) const ONCE_PIXEL_SHADERS: [&str; 6] = [
     // One-time env BRDF / area light / hair phase LUT integration (e4d137db, #335):
     // dropped once, these targets stay zeroed (black skin, crushed interiors).
     "a467d848ace5810d",
@@ -516,7 +511,7 @@ pub(crate) struct State {
     /// The host copies those recordings named (whether the index buffer's,
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
-    input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    input_copies: Vec<(bool, LentCopy, u64, u64)>,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -587,6 +582,10 @@ impl Asker {
 /// Slots of a [`Memo`].
 const MEMO_SLOTS: usize = 64;
 
+/// A host copy for one use, as [`Memo::find`] answers: the fed heap's one
+/// copy named as it stands, or a reference held (`crate::lent`).
+type LentCopy = crate::lent::Lent<crate::shadow::Shadow>;
+
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
 /// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
@@ -618,8 +617,11 @@ impl Memo {
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
     /// found and kept.
+    ///
+    /// The fed heap's copy is named with no reference taken ([`LentCopy`],
+    /// `SIMONE_FED_BORROW`): it is never let go.
     #[track_caller]
-    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<LentCopy> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
@@ -644,7 +646,7 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            return Some(fed.clone());
+            return Some(LentCopy::of_fed(fed, crate::perf_flags::fed_borrow()));
         }
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
@@ -679,7 +681,7 @@ impl Memo {
                 );
             }
             shadow.used_again();
-            return Some(shadow.clone());
+            return Some(LentCopy::Held(shadow.clone()));
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(
@@ -696,7 +698,7 @@ impl Memo {
             }
             self.slots[i] = Some((address, len, shadow.clone()));
         }
-        found
+        found.map(LentCopy::Held)
     }
 }
 
@@ -1555,7 +1557,7 @@ fn table_constants(
     {
         if let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+            crate::host::CONSTANTS_IN_PLACE.add(1);
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
             return Some(Constants::InHeap(units));
@@ -1659,11 +1661,11 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
 }
 
 /// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
+static DRAWN: crate::stripes::Striped = crate::stripes::Striped::new();
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
-    DRAWN.load(Ordering::Relaxed)
+    DRAWN.load()
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -2403,10 +2405,10 @@ fn dropped(pipeline: usize) {
 }
 
 /// Dispatches run on the host so far.
-static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+static DISPATCHED: crate::stripes::Striped = crate::stripes::Striped::new();
 
 pub(crate) fn dispatched() -> u64 {
-    DISPATCHED.load(Ordering::Relaxed)
+    DISPATCHED.load()
 }
 
 /// The host address of a root constant buffer view: its buffer's host
@@ -2456,7 +2458,7 @@ fn view_bias(
     roots: &[Root],
     blocks: &[UploadBlock],
     slot: u8,
-    find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+    find: impl FnOnce(u64) -> Option<LentCopy>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
@@ -3391,7 +3393,9 @@ impl State {
         if kind == USER_VIEW_BIAS {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
-            return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| crate::shadow::find(a, 1));
+            return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| {
+                crate::shadow::find(a, 1).map(LentCopy::Held)
+            });
         }
         if kind.wrapping_sub(simone_shader::emit::sites::USER_RTAS) < u32::from(simone_shader::emit::sites::RTAS_VIEWS) {
             // The host structure view a ray query traces (`bind` binds it); the shader
@@ -3669,11 +3673,16 @@ impl State {
         }
         {
             let _z = simone_tracy::zone_fine!("bind: cardzones mark");
+            // (True only with the probe of ordering points, `crate::order`:
+            // its barrier in front of this draw or dispatch.)
             if crate::gpupasses::on() {
-                crate::gpupasses::bind(list, p, compute, self.targets_key, || self.pass_targets());
+                let key = self.targets_key;
+                if crate::gpupasses::bind(list, p, compute, key, || self.pass_targets()) {
+                    crate::barriers::probe_point(list, compute);
+                }
             }
             if compute || crate::cardzones::draws_by_pipeline() {
-                crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+                crate::cardzones::mark(list, p.pso.id() as u64, || crate::cardzones::pipeline(p));
             } else {
                 crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
             }
@@ -3718,24 +3727,40 @@ impl State {
             self.host_roots[usize::from(compute)] = root;
             self.sent.begin(compute);
         }
-        // By host object: a title pipeline released and another made at its
-        // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        // By the host pipeline's own number for the run (`crate::pipeline::release::Slot::id`):
+        // a title pipeline released and another made at its address is another host
+        // pipeline with another number. Not by the address of the host's object: that object
+        // can go and come back (`crate::pipeline::release`), and the list that set it keeps
+        // the one it set.
+        let id = p.pso.id();
+        if self.host_pipeline != id {
             let _z = simone_tracy::zone_fine!("bind: set pipeline");
-            {
-                let _z = simone_tracy::zone_fine!("setpso: SetPipelineState");
-                // SAFETY: an open list and a live pipeline.
-                unsafe { l.SetPipelineState(&p.pso) };
+            // Set and kept with the slot's lock held, so the host's object cannot be let go
+            // between the two. The title may release the pipeline before it submits the list,
+            // and the layer may let the object go: the list's own reference holds it until the
+            // list is cleared.
+            let set = p.pso.with(|pso| {
+                {
+                    let _z = simone_tracy::zone_fine!("setpso: SetPipelineState");
+                    // SAFETY: an open list and a live pipeline.
+                    unsafe { l.SetPipelineState(pso) };
+                }
+                let _z = simone_tracy::zone_fine!("setpso: keep pipeline");
+                list.keep(pso);
+            });
+            if !set {
+                // Let go between this draw's ask and here (the idle time passed between the
+                // two): left out, as with no pipeline.
+                crate::pipeline::release::missed();
+                return false;
             }
-            self.host_pipeline = p.pso.as_raw() as usize;
+            // For the minute's count of the pipelines in use: here, at a list's change of
+            // pipeline, not at every draw.
+            p.pso.used();
+            self.host_pipeline = id;
             {
                 let _z = simone_tracy::zone_fine!("setpso: used_pipeline");
-                list.used_pipeline_of(p.pso.as_raw() as usize, &p.name);
-            }
-            // The title may release the pipeline before it submits the list.
-            {
-                let _z = simone_tracy::zone_fine!("setpso: keep pipeline");
-                list.keep(&p.pso);
+                list.used_pipeline_of(id, &p.name);
             }
             {
                 let _z = simone_tracy::zone_fine!("setpso: keep root signature");
@@ -5008,7 +5033,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        DISPATCHED.add(1);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5827,7 +5852,7 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    DRAWN.add(1);
                     true
                 }
                 Err(_) => false,
@@ -7459,7 +7484,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            DRAWN.add(1);
         }
         self.queried(list, ran);
         if !ran {
@@ -7633,7 +7658,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            DRAWN.add(1);
         }
         self.queried(list, ran);
         if !ran {
@@ -7897,9 +7922,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            DISPATCHED.add(1);
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            DRAWN.add(1);
         }
         true
     }
@@ -8403,6 +8428,11 @@ fn readable(
                 // SAFETY: a live resource.
                 let d = unsafe { copy.texture.GetDesc() };
                 crate::skinstat::read(*resource as usize, &d);
+                // (A volume also when the title fills it: a colour table.)
+                let volume = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+                if (d.Flags.0 & 7 != 0 || volume) && crate::capture::sources() {
+                    crate::capture::note_target(*resource as This);
+                }
                 if d.Flags.0 & 7 == 0 {
                     tracing::trace!(
                         resource = format_args!("{resource:#x}"),

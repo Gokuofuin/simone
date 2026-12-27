@@ -507,8 +507,19 @@ static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
+/// Counts that only go up: two lines read them ([`new_of`]), each what came since its own last
+/// reading.
 static LATE: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// What [`line`] (diagnostics builds: [`report`]) has read of [`LATE`] and [`DROPPED`].
+static LATE_IN_LINE: AtomicU64 = AtomicU64::new(0);
+static DROPPED_IN_LINE: AtomicU64 = AtomicU64::new(0);
+
+/// What `count` went up by since the last call with this `seen`.
+fn new_of(count: &AtomicU64, seen: &AtomicU64) -> u64 {
+    let now = count.load(Relaxed);
+    now.saturating_sub(seen.swap(now, Relaxed))
+}
 static COPIED: AtomicU64 = AtomicU64::new(0);
 static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the last line ([`line`]), in microseconds: the swap chain's
@@ -1928,8 +1939,6 @@ fn shown_pacing() {
     let at = |share: f64| f64::from(times[((times.len() - 1) as f64 * share).round() as usize]) / 1e3;
     let under = |ms: u32| times.iter().filter(|&&t| t < ms * 1000).count();
     let over = |ms: u32| times.iter().filter(|&&t| t > ms * 1000).count();
-    let late = LATE.load(Relaxed);
-    let dropped = DROPPED.load(Relaxed);
     tracing::info!(
         "frame generation: pictures shown {:.1} a second; between them shortest {:.1} ms, median {:.1}, 95th \
          percentile {:.1}, longest {:.1}; {} of {} under 8 ms, {} over 25 ms; {} of the title's own shown late, {} \
@@ -1942,8 +1951,8 @@ fn shown_pacing() {
         under(8),
         times.len(),
         over(25),
-        late.wrapping_sub(LATE_LOGGED.swap(late, Relaxed)),
-        dropped.wrapping_sub(DROPPED_LOGGED.swap(dropped, Relaxed)),
+        new_of(&LATE, &LATE_LOGGED),
+        new_of(&DROPPED, &DROPPED_LOGGED),
     );
 }
 
@@ -2021,7 +2030,8 @@ pub(crate) fn line() {
         let title = take(&TITLE_FRAMES);
         let presented = take(&PRESENTED);
         let generated: u64 = GENERATED.iter().map(take).sum();
-        let (dropped, late) = (take(&DROPPED), take(&LATE));
+        let dropped = new_of(&DROPPED, &DROPPED_IN_LINE);
+        let late = new_of(&LATE, &LATE_IN_LINE);
         let aside = take(&NO_INPUTS) + take(&NO_CAMERA) + take(&STEPPED_ASIDE) + FAILED.iter().map(take).sum::<u64>();
         let waits: [u64; 4] = std::array::from_fn(|i| take(&WAITS_US[i]));
         let stamped: [[u64; 3]; 2] = std::array::from_fn(|k| std::array::from_fn(|i| take(&STAMPED[k][i])));
@@ -2094,11 +2104,29 @@ pub(crate) fn report(frames: f64) {
         take(&FAILED[dlss]) / frames,
         take(&FAILED[fsr]) / frames,
         take(&RESETS) / frames,
-        take(&LATE) / frames,
-        take(&DROPPED) / frames,
+        new_of(&LATE, &LATE_IN_LINE) as f64 / frames,
+        new_of(&DROPPED, &DROPPED_IN_LINE) as f64 / frames,
         UNSUBMITTED.swap(0, Relaxed),
         FEATURES[dlss].load(Relaxed),
         FEATURES[fsr].load(Relaxed),
         COPIES_MADE.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_reader_of_a_count_sees_all_of_it() {
+        let (count, pictures, line) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+        count.fetch_add(3, Relaxed);
+        assert_eq!(new_of(&count, &pictures), 3);
+        count.fetch_add(2, Relaxed);
+        // The other line read in between took nothing away (it gave 2^64 - 3 when it did).
+        assert_eq!(new_of(&count, &line), 5);
+        assert_eq!(new_of(&count, &pictures), 2);
+        assert_eq!(new_of(&count, &pictures), 0);
+        assert_eq!(new_of(&count, &line), 0);
+    }
 }

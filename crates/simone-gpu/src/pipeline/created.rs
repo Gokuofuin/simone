@@ -942,6 +942,267 @@ mod tests {
         println!("pixel programs in the live-quads form: {form}; dxil {bytes_live} -> {bytes_left} bytes in all");
     }
 
+    /// Which of the title's programs the pipelines of the drawn list have, and whether a draw
+    /// with each waits for its pipeline whatever the wait budget (`make::Pending::lasting`):
+    /// by the rule before (compute, or a pixel program of twelve hashes) and by the rule now
+    /// (`make::draws_once`). Reads `created-pipelines.bin`, `created-shaders.bin` and
+    /// `drawn-pipelines.txt` of the folder; writes nothing. Prints the last
+    /// `SIMONE_DRAWN_TAIL` lines of the drawn list (60 if not set: a session's lines are in the
+    /// order of the first draws), and counts the decoration passes over the whole list and
+    /// over all creations.
+    #[test]
+    #[ignore = "offline: SIMONE_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn drawn_pipelines_by_the_titles_names() {
+        use super::super::make::{draws_once, entry_name, quad_key};
+        /// The hashes the rule before knew a one-time pixel program by.
+        const BEFORE: [&str; 12] = [
+            "c0a7fe77b1862e10",
+            "0d1575a396dfe513",
+            "b7cfd8dda91ebb6b",
+            "280967ad158cee0b",
+            "fcee612943c008e0",
+            "d126bcae5d5d8d26",
+            "a467d848ace5810d",
+            "8992ac65c3b6b5eb",
+            "f9b6e2728e0628b0",
+            "1b86ffadd1d70850",
+            "8919e24c5ce2816a",
+            "2a0d503ba0532798",
+        ];
+        let Some(dir) = std::env::var_os("SIMONE_LIST_BENCH_DIR").map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        let tail = std::env::var("SIMONE_DRAWN_TAIL")
+            .ok()
+            .and_then(|n| n.trim().parse::<usize>().ok())
+            .unwrap_or(60);
+        let recipes = parse(&std::fs::read(dir.join(FILE)).unwrap()).0;
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let mut containers: HashMap<String, &[u8]> = HashMap::new();
+        visit_shaders(&bytes, |full, container| {
+            containers.insert(full.to_hex()[..16].to_owned(), container);
+        });
+        let name = |hash: &str| {
+            containers
+                .get(hash)
+                .and_then(|c| entry_name(c))
+                .unwrap_or("?")
+        };
+        // A name without its permutation bits and its hash: `PS_BakeDecorations`.
+        let stem = |name: &str| {
+            let mut parts: Vec<&str> = name.trim_end_matches("_Wrapped").split('_').collect();
+            if parts
+                .last()
+                .is_some_and(|p| p.len() == 8 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                parts.pop();
+            }
+            if parts
+                .last()
+                .is_some_and(|p| p.len() == 4 && p.bytes().all(|b| b == b'0' || b == b'1'))
+            {
+                parts.pop();
+            }
+            parts.join("_")
+        };
+        let compute =
+            |r: &Listed| matches!(r.shaders.as_slice(), [(stage, _)] if *stage == "compute");
+        let before = |r: &Listed| {
+            compute(r)
+                || r.shaders
+                    .iter()
+                    .any(|(_, hash)| BEFORE.contains(&hash.as_str()))
+        };
+        let now = |r: &Listed| {
+            compute(r)
+                || r.shaders.iter().any(|(stage, hash)| {
+                    draws_once(
+                        stage,
+                        hash,
+                        containers.get(hash.as_str()).copied().unwrap_or_default(),
+                    )
+                })
+        };
+        let decoration = |r: &Listed| {
+            !compute(r)
+                && now(r)
+                && !r
+                    .shaders
+                    .iter()
+                    .any(|(_, h)| BEFORE[6..].contains(&h.as_str()))
+        };
+        let names = |r: &Listed| {
+            r.shaders
+                .iter()
+                .map(|(stage, hash)| format!("{stage} {hash} {}", name(hash)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        println!(
+            "creations={} containers={}",
+            recipes.len(),
+            containers.len()
+        );
+
+        // The hashes of the rule before, by the title's names.
+        for hash in BEFORE {
+            let named = if containers.contains_key(hash) {
+                name(hash)
+            } else {
+                "not in this cache"
+            };
+            let by_name = containers
+                .get(hash)
+                .is_some_and(|c| draws_once("pixel", "", c));
+            println!(
+                "hash of the rule before: {hash} {named} (lasting by its name now: {by_name})"
+            );
+        }
+
+        // Every pixel program with a decoration pass's name, and those the rule before had.
+        let mut pixel: HashSet<&str> = HashSet::new();
+        for r in &recipes {
+            pixel.extend(
+                r.shaders
+                    .iter()
+                    .filter(|(stage, _)| *stage == "pixel")
+                    .map(|(_, hash)| hash.as_str()),
+            );
+        }
+        let mut passes: HashMap<String, [usize; 2]> = HashMap::new();
+        for hash in &pixel {
+            let Some(container) = containers.get(*hash) else {
+                continue;
+            };
+            if draws_once("pixel", "", container) {
+                let count = passes.entry(stem(name(hash))).or_default();
+                count[0] += 1;
+                count[1] += usize::from(BEFORE.contains(hash));
+            }
+        }
+        let mut passes: Vec<_> = passes.into_iter().collect();
+        passes.sort();
+        for (stem, [programs, known]) in &passes {
+            println!(
+                "pixel programs named {stem}*: {programs}, of them in the list of the rule before: {known}"
+            );
+        }
+        // Names that tell of decorations or a bake and are not held by the rule now (any stage).
+        let mut others: HashMap<String, usize> = HashMap::new();
+        for (hash, container) in &containers {
+            let named = entry_name(container).unwrap_or("?");
+            let told = ["Decorat", "Bake", "Tattoo"]
+                .iter()
+                .any(|word| named.contains(word));
+            if told && !draws_once("pixel", hash, container) {
+                *others.entry(stem(named)).or_default() += 1;
+            }
+        }
+        let mut others: Vec<_> = others.into_iter().collect();
+        others.sort();
+        for (stem, programs) in &others {
+            println!(
+                "other programs named of decorations or a bake, not held by name: {stem}* {programs}"
+            );
+        }
+
+        // The creations: by key, and by the key of their quad mask variant.
+        let mut by_key: HashMap<String, (usize, bool)> = HashMap::new();
+        let [mut created, mut created_before, mut vertex_only] = [0usize; 3];
+        for (at, r) in recipes.iter().enumerate() {
+            let key = r.key();
+            by_key.insert(quad_key(&key), (at, true));
+            by_key.insert(key, (at, false));
+            if decoration(r) {
+                created += 1;
+                created_before += usize::from(before(r));
+            } else if r
+                .shaders
+                .iter()
+                .any(|(_, hash)| name(hash).contains("BakeDecorations"))
+            {
+                vertex_only += 1;
+                println!(
+                    "a creation with a decoration bake's program and no decoration pass's pixel program: {}",
+                    names(r)
+                );
+            }
+        }
+        println!(
+            "creations with a decoration pass's pixel program: {created}, lasting by the rule before: {created_before}; \
+             with a bake's other program only: {vertex_only}"
+        );
+
+        // The drawn list, in the file's order.
+        let text = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap();
+        let lines: Vec<(&str, &str)> = text
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                Some((parts.next()?, parts.next().unwrap_or("-")))
+            })
+            .collect();
+        let [mut unknown, mut drawn, mut drawn_before, mut variants] = [0usize; 4];
+        let mut by_session: std::collections::BTreeMap<&str, [usize; 2]> =
+            std::collections::BTreeMap::new();
+        let mut by_stem: std::collections::BTreeMap<String, [usize; 2]> =
+            std::collections::BTreeMap::new();
+        for (key, session) in &lines {
+            let Some(&(at, variant)) = by_key.get(*key) else {
+                unknown += 1;
+                continue;
+            };
+            let r = &recipes[at];
+            if decoration(r) {
+                drawn += 1;
+                drawn_before += usize::from(before(r));
+                variants += usize::from(variant);
+                let count = by_session.entry(session).or_default();
+                count[0] += 1;
+                count[1] += usize::from(before(r));
+                let pass = r
+                    .shaders
+                    .iter()
+                    .find(|(stage, _)| *stage == "pixel")
+                    .map_or("?", |(_, hash)| name(hash));
+                let count = by_stem.entry(stem(pass)).or_default();
+                count[0] += 1;
+                count[1] += usize::from(before(r));
+            }
+        }
+        println!(
+            "drawn list: lines={} of no listed creation={unknown}; with a decoration pass's pixel program: {drawn} \
+             (quad mask variants {variants}), lasting by the rule before: {drawn_before}",
+            lines.len()
+        );
+        for (session, [all, known]) in &by_session {
+            println!(
+                "  session {session}: {all} decoration pipelines drawn first, lasting by the rule before: {known}"
+            );
+        }
+        for (stem, [all, known]) in &by_stem {
+            println!("  {stem}*: {all} drawn, lasting by the rule before: {known}");
+        }
+        println!("the last {tail} lines of the drawn list (the last line is 1):");
+        let from = lines.len().saturating_sub(tail);
+        for (at, (key, session)) in lines.iter().enumerate().skip(from) {
+            let nth = lines.len() - at;
+            match by_key.get(*key) {
+                Some(&(recipe, variant)) => {
+                    let r = &recipes[recipe];
+                    println!(
+                        "{nth:>4} {key} session={session} quad_variant={variant} before={} now={} | {}",
+                        before(r),
+                        now(r),
+                        names(r)
+                    );
+                }
+                None => println!("{nth:>4} {key} session={session} of no listed creation"),
+            }
+        }
+    }
+
     #[test]
     #[ignore = "offline timing: SIMONE_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn compare_listed_shader_resolution() {

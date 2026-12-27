@@ -322,7 +322,10 @@ pub(crate) fn with_state_part(
     });
     // (Not made on a host list of its own: `f` was not called.)
     if let (None, Some(f)) = (part, f) {
-        with_state(this, f);
+        with_state(this, |host, state| {
+            host.note_effect();
+            f(host, state)
+        });
     }
 }
 
@@ -342,7 +345,10 @@ pub(crate) fn with_recording_part<R>(
     match (part, f) {
         (Some(made), _) => made,
         // (Not made on a host list of its own: `f` was not called.)
-        (None, Some(f)) => with_recording(this, f),
+        (None, Some(f)) => with_recording(this, |host, state| {
+            host.note_effect();
+            f(host, state)
+        }),
         (None, None) => None,
     }
 }
@@ -426,7 +432,46 @@ unsafe impl Send for Idle {}
 /// command allocators and two lists, and for four in ten a budget and an
 /// argument buffer (one run: "104 host lists made 21.2 ms" a frame, and the
 /// graphics kernel's time to free them).
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+static IDLE: std::sync::Mutex<(std::collections::VecDeque<Idle>, u64)> =
+    std::sync::Mutex::new((std::collections::VecDeque::new(), 0));
+
+/// The fewest lists [`IDLE`] held, minute by minute of the world: what no thread took, which a
+/// pause may let go ([`release_idle`]). Written with `IDLE` locked.
+static IDLE_LOW: crate::drivermem::Low = crate::drivermem::Low::new();
+
+/// A minute of the world ended (`crate::drivermem::second`): [`IDLE_LOW`]'s marks move on.
+pub(crate) fn idle_world_minute() {
+    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    IDLE_LOW.minute(idle.0.len());
+}
+
+/// The host lists kept idle, and of them the ones no thread took in the last minutes of the
+/// world (`crate::drivermem::Low::unused`).
+pub(crate) fn idle_counts() -> (u32, Option<u32>) {
+    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    (idle.0.len() as u32, IDLE_LOW.unused())
+}
+
+/// Lets go of idle host lists, the ones longest idle first ([`idle_list`] takes the one given
+/// back last): as many as `most` says, given how many are idle and how many of them no thread
+/// took (asked with [`IDLE`] locked), and how many that was. They are dropped on the calling
+/// thread, with no lock held.
+///
+/// A list in `IDLE` has run ([`recycle`] keeps only those), is closed and cleared and holds no
+/// allocator (`crate::host::HostList::release`): the card runs nothing of it. [`recycle`] drops
+/// the ones past [`IDLE_MOST`] in that same state.
+pub(crate) fn release_idle(most: impl FnOnce(u32, Option<u32>) -> u32) -> u32 {
+    let cold: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let len = idle.0.len();
+        let n = (most(len as u32, IDLE_LOW.unused()) as usize).min(len);
+        IDLE_LOW.released(n as u32);
+        let cold: Vec<Idle> = idle.0.drain(..n).collect();
+        idle.1 -= cold.iter().map(|Idle(_, bytes)| bytes).sum::<u64>();
+        cold
+    };
+    cold.len() as u32
+}
 
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
@@ -462,7 +507,9 @@ fn states_of(list: &List, state: crate::draw::State) -> Vec<crate::draw::State> 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
 fn idle_list() -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0.pop()?;
+    let taken = idle.0.pop_back();
+    IDLE_LOW.taken(idle.0.len());
+    let Idle(list, bytes) = taken?;
     idle.1 -= bytes;
     Some(list)
 }
@@ -533,7 +580,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
             for (host, bytes) in to_idle {
                 if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-                    idle.0.push(Idle(host, bytes));
+                    idle.0.push_back(Idle(host, bytes));
                     idle.1 += bytes;
                 } else {
                     #[cfg(feature = "diagnostics")]
@@ -570,7 +617,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+            idle.0.push_back(Idle(host, bytes));
             idle.1 += bytes;
         } else {
             #[cfg(feature = "diagnostics")]
@@ -1272,6 +1319,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
+            list.note_effect();
         }
     }
     0
@@ -1390,6 +1438,11 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             list.keep(&through);
         } else {
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
+            // A readback object's copy is a copy destination from here by
+            // the legacy state rules: the copy behind the submission takes
+            // it to the copy-source state (`crate::copyback::readbacks`).
+            // (Not through one buffer, above: the first copy read it.)
+            list.readback_copied(&to);
         }
     }
     crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
@@ -1716,6 +1769,10 @@ fn read_back(
         };
         copy.refresh(list, data as u64, bytes, crate::askwhy::Ask::sized(crate::askwhy::Who::CopyDest, bytes as u64));
         copy.gpu_writes(list, data as u64, bytes);
+        // The copy below writes it: a readback object's copy is a copy
+        // destination from there by the legacy state rules (as in
+        // `copy_owned`).
+        list.readback_copied(&copy);
         #[cfg(feature = "diagnostics")]
         crate::regions::on_card(data as usize, 0, bytes as usize);
         title.offset = copy.offset(data as u64);
@@ -2636,6 +2693,8 @@ mod state {
 }
 
 fn count_draw() {
+    // (A record thread of the title is known by its first draw.)
+    crate::threadgroups::recording();
     count_call(crate::phasetimes::Call::Draw);
 }
 
@@ -2954,6 +3013,23 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         && let Some(list) = host_list(this)
     {
         let _orders = crate::barriers::title_groups(list, count, groups);
+        #[cfg(feature = "diagnostics")]
+        if _orders {
+            crate::barriers::title_ordered_indirect(list);
+        }
+    }
+}
+
+/// [`barrier_groups`] for calls of the title's (each its group count and
+/// groups, none of no groups) that follow each other with no command between
+/// (the replay of a noted stream, `SIMONE_BARRIER_JOIN`): one host call
+/// where that gives the host the same (`crate::barriers::title_groups_joined`).
+fn barrier_groups_joined(this: This, calls: &[(u32, *const u8)]) {
+    let _zone = simone_tracy::zone_fine!("list: barrier groups");
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::WaitsForGroups, calls.len() as u64);
+    if let Some(list) = host_list(this) {
+        let _orders = crate::barriers::title_groups_joined(list, calls);
         #[cfg(feature = "diagnostics")]
         if _orders {
             crate::barriers::title_ordered_indirect(list);

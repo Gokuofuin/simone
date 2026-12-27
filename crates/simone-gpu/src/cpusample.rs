@@ -56,6 +56,12 @@
 //!
 //! `SIMONE_SAMPLE_PHASES=<id>,<id>` adds to the report the scope `in phase N`
 //! for each listed phase: the samples that were taken while a thread was in it.
+//!
+//! The threads of the replay pool (`SIMONE_DEFER_RECORD`, [`KIND_REPLAY`]) have
+//! a scope of their own, `replay threads`: the samples whose leaf is not a
+//! wait, by leaf function, by function in the stack, and, for a leaf outside
+//! the exe (the video driver, the heap, a copy), by the module with the
+//! nearest function of the exe that called into it.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -130,6 +136,10 @@ const THREAD_LEAVES: usize = 5;
 const THREAD_MODULES: usize = 3;
 /// Characters of the name of a leaf function in a line of `threads by cpu`.
 const LEAF_SHOWN: usize = 70;
+/// Functions in each list of the scope `replay threads`.
+const TOP_REPLAY: usize = 70;
+/// Unique stacks of the replay threads that a report's span keeps.
+const MAX_REPLAY_STACKS: usize = 100_000;
 /// Functions in each list of a scope `in phase N` (`SIMONE_SAMPLE_PHASES`).
 const TOP_PHASE: usize = 30;
 /// A leaf whose name begins with one of these is a wait: the thread is idle.
@@ -742,6 +752,30 @@ impl Stacks {
     }
 }
 
+/// The unique stacks of the samples of the replay threads ([`KIND_REPLAY`]) in
+/// a report's span: by the function keys of the stack (the leaf first), the
+/// samples.
+#[derive(Default)]
+struct ReplayStacks {
+    stacks: HashMap<Box<[u64]>, u64>,
+    /// Samples whose stack was new when the table was full.
+    lost: u64,
+}
+
+impl ReplayStacks {
+    /// One sample with the function keys `keys` (the leaf first). Allocates
+    /// for a new stack: the caller has resumed the thread.
+    fn add(&mut self, keys: &[u64], limit: usize) {
+        if let Some(count) = self.stacks.get_mut(keys) {
+            *count += 1;
+        } else if self.stacks.len() >= limit {
+            self.lost += 1;
+        } else {
+            self.stacks.insert(keys.into(), 1);
+        }
+    }
+}
+
 /// The sums of a report's span.
 struct Stats {
     /// Samples taken, and the thread's samples that got nothing.
@@ -772,6 +806,8 @@ struct Stats {
     every: Profile,
     per_thread: HashMap<u32, ThreadAcc>,
     stacks: Stacks,
+    /// The samples of the replay threads.
+    replay: ReplayStacks,
 }
 
 impl Stats {
@@ -804,6 +840,7 @@ impl Stats {
                 HashMap::new()
             },
             stacks: Stacks::new(MAX_STACKS),
+            replay: ReplayStacks::default(),
         }
     }
 }
@@ -911,6 +948,9 @@ impl Frames {
         let Some(slot) = slot else { return };
         stats.registered += 1;
         stats.threads[slot] += 1;
+        if SLOTS[slot].kind.load(Relaxed) & KIND_REPLAY != 0 {
+            stats.replay.add(keys, MAX_REPLAY_STACKS);
+        }
         *stats.phases.entry(phase).or_default() += 1;
         stats.all.add(keys, module);
         if phase != NO_PHASE {
@@ -1342,6 +1382,170 @@ fn profile_lines_top(
     lines.extend(list_lines("excl", scope, p.samples, &exclusive));
     let inclusive = top_named(&p.incl, top, &mut |key| names.function(key, module_of(key)));
     lines.extend(list_lines("incl", scope, p.samples, &inclusive));
+    lines
+}
+
+/// One unique stack of a replay thread with names: each frame (the leaf
+/// first) as the report shows it ([`shown_name`]) with whether it is in the
+/// exe itself, the module of the leaf, and the samples.
+struct ReplayStack {
+    frames: Vec<(String, bool)>,
+    module: String,
+    count: u64,
+}
+
+/// How the scope of the replay threads shows the function `name` of the
+/// module `module`: a function of another module that has no name of its own
+/// (`module+0xoffset`) counts for its module, and a name loses the offset
+/// into the function.
+fn shown_name(name: &str, module: &str, own: bool) -> String {
+    let unnamed = name.starts_with("0x")
+        || name.starts_with("title+0x")
+        || name
+            .strip_prefix(module)
+            .is_some_and(|rest| rest.starts_with("+0x"));
+    if unnamed {
+        return if own || module.is_empty() {
+            name.to_owned()
+        } else {
+            module.to_owned()
+        };
+    }
+    match name.rsplit_once("+0x") {
+        Some((function, offset)) if offset.chars().all(|c| c.is_ascii_hexdigit()) => {
+            function.to_owned()
+        }
+        _ => name.to_owned(),
+    }
+}
+
+/// The lines of the scope `replay threads`: the samples at work (the leaf is
+/// not a wait), by leaf, by function in the stack (once a stack), and, for a
+/// leaf outside the exe, by the leaf's module with the nearest function of
+/// the exe above it. The shares are of the samples at work.
+fn replay_lines(stacks: &[ReplayStack], lost: u64) -> Vec<String> {
+    const SCOPE: &str = "replay threads";
+    let total: u64 = stacks.iter().map(|s| s.count).sum();
+    if total == 0 {
+        return vec![format!("sampler: {SCOPE}: no samples")];
+    }
+    let work = || {
+        stacks
+            .iter()
+            .filter(|s| s.frames.first().is_some_and(|(leaf, _)| !is_wait(leaf)))
+    };
+    let busy: u64 = work().map(|s| s.count).sum();
+    let mut lines = vec![format!(
+        "sampler: {SCOPE}: {total} samples, {busy} at work ({:.1}%), the others in a wait; {lost} samples with a new \
+         stack did not fit; the shares of the lists are of the samples at work",
+        busy as f64 * 100.0 / total as f64
+    )];
+    let [mut modules, mut excl, mut incl, mut outside]: [HashMap<String, u64>; 4] =
+        Default::default();
+    for s in work() {
+        let (leaf, own) = &s.frames[0];
+        *modules.entry(s.module.clone()).or_default() += s.count;
+        *excl.entry(leaf.clone()).or_default() += s.count;
+        for (i, (name, _)) in s.frames.iter().enumerate() {
+            if !s.frames[..i].iter().any(|(before, _)| before == name) {
+                *incl.entry(name.clone()).or_default() += s.count;
+            }
+        }
+        if !own {
+            let caller = s.frames[1..]
+                .iter()
+                .find(|(_, own)| *own)
+                .map_or("(no function of the exe)", |(name, _)| name.as_str());
+            *outside
+                .entry(format!("{} <- {caller}", s.module))
+                .or_default() += s.count;
+        }
+    }
+    let top = |counts: HashMap<String, u64>, n: usize| {
+        let mut rows: Vec<(String, u64)> = counts.into_iter().collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        rows.truncate(n);
+        rows
+    };
+    let shown: Vec<String> = top(modules, 12)
+        .iter()
+        .map(|(name, count)| format!("{name} {:.1}%", *count as f64 * 100.0 / busy.max(1) as f64))
+        .collect();
+    lines.push(format!(
+        "sampler: modules of the leaf, {SCOPE} ({busy} samples): {}",
+        shown.join(", ")
+    ));
+    lines.extend(list_lines("excl", SCOPE, busy, &top(excl, TOP_REPLAY)));
+    lines.extend(list_lines("incl", SCOPE, busy, &top(incl, TOP_REPLAY)));
+    lines.extend(list_lines(
+        "outside",
+        SCOPE,
+        busy,
+        &top(outside, TOP_REPLAY),
+    ));
+    lines.extend(replay_caller_lines(work(), busy));
+    lines
+}
+
+/// The functions whose callers the scope of the replay threads lists: what
+/// allocates and copies, which a list by leaf or by function does not place.
+/// Each is looked for as a part of a frame's name.
+const REPLAY_CALLERS: &[&str] = &[
+    "RawVecInner::finish_grow",
+    "RtlAllocateHeap",
+    "RtlFreeHeap",
+    "memmove",
+];
+
+/// For each of [`REPLAY_CALLERS`], the [`CALLER_FRAMES`] frames above it in
+/// the `stacks` at work that have it (above its run nearest the leaf), most
+/// counted first. `busy`: the samples at work.
+fn replay_caller_lines<'a>(
+    stacks: impl Iterator<Item = &'a ReplayStack> + Clone,
+    busy: u64,
+) -> Vec<String> {
+    const SCOPE: &str = "(replay threads)";
+    let mut lines = Vec::new();
+    for target in REPLAY_CALLERS {
+        let mut total = 0;
+        let mut paths: HashMap<String, u64> = HashMap::new();
+        for s in stacks.clone() {
+            let hit = |frame: &(String, bool)| frame.0.contains(target);
+            let Some(first) = s.frames.iter().position(hit) else {
+                continue;
+            };
+            total += s.count;
+            let run = s.frames[first..].iter().take_while(|f| hit(f)).count();
+            let above: Vec<String> = s.frames[first + run..]
+                .iter()
+                .take(CALLER_FRAMES)
+                .map(|(name, _)| short(name))
+                .collect();
+            let path = if above.is_empty() {
+                "<top of the stack>".to_owned()
+            } else {
+                above.join(" <- ")
+            };
+            *paths.entry(path).or_default() += s.count;
+        }
+        if total == 0 {
+            continue;
+        }
+        let mut rows: Vec<(String, u64)> = paths.into_iter().collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        rows.truncate(TOP_PATHS);
+        lines.push(format!(
+            "sampler: callers of {target} {SCOPE}: {total} samples, {:.1}% of the {busy} at work",
+            total as f64 * 100.0 / busy.max(1) as f64
+        ));
+        lines.extend(list_lines_to(
+            &format!("callers of {target}"),
+            SCOPE,
+            total,
+            &rows,
+            MAX_PATH_SHOWN,
+        ));
+    }
     lines
 }
 
@@ -1795,6 +1999,34 @@ fn report(
     }
     for line in profile_lines("all phases", &stats.all, names, frames) {
         tracing::info!("{line}");
+    }
+    if !stats.replay.stacks.is_empty() {
+        // SAFETY: asks for the base of the exe itself.
+        let own = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+        let module_of = |key: u64| frames.module_of.get(&key).copied().unwrap_or(0);
+        let named: Vec<ReplayStack> = stats
+            .replay
+            .stacks
+            .iter()
+            .map(|(keys, &count)| ReplayStack {
+                frames: keys
+                    .iter()
+                    .map(|&key| {
+                        let module = module_of(key);
+                        let name = names.function(key, module);
+                        (
+                            shown_name(&name, &names.module(module), module == own),
+                            module == own,
+                        )
+                    })
+                    .collect(),
+                module: names.module(keys.first().map_or(0, |&key| module_of(key))),
+                count,
+            })
+            .collect();
+        for line in replay_lines(&named, stats.replay.lost) {
+            tracing::info!("{line}");
+        }
     }
     let scope = format!("phase {LIGHTING}");
     for line in profile_lines(&scope, &stats.lighting, names, frames) {
@@ -2695,6 +2927,147 @@ mod tests {
         assert!(!is_wait("SwitchToThread"));
         assert!(!is_wait("simone_gpu::draw::State::bind"));
         assert!(!is_wait("ntdll.dll+0x9c4f0"));
+    }
+
+    #[test]
+    fn a_frame_of_another_module_with_no_name_counts_for_its_module() {
+        assert_eq!(
+            shown_name("nvwgf2umx.dll+0x1234", "nvwgf2umx.dll", false),
+            "nvwgf2umx.dll"
+        );
+        assert_eq!(
+            shown_name("simone.exe+0x1234", "simone.exe", true),
+            "simone.exe+0x1234"
+        );
+        assert_eq!(
+            shown_name("RtlAllocateHeap+0x1c", "ntdll.dll", false),
+            "RtlAllocateHeap"
+        );
+        assert_eq!(
+            shown_name("simone_gpu::draw::State::bind", "simone.exe", true),
+            "simone_gpu::draw::State::bind"
+        );
+        assert_eq!(shown_name("title+0x10", "game.exe", false), "game.exe");
+        // (Not an offset into a function: the name stays.)
+        assert_eq!(shown_name("a+0xzz", "m.dll", false), "a+0xzz");
+    }
+
+    #[test]
+    fn the_replay_stacks_keep_a_count_for_each_stack_up_to_their_limit() {
+        let mut stacks = ReplayStacks::default();
+        stacks.add(&[1, 2], 2);
+        stacks.add(&[1, 2], 2);
+        stacks.add(&[3], 2);
+        stacks.add(&[4], 2);
+        stacks.add(&[3], 2);
+        assert_eq!(stacks.stacks[&[1u64, 2][..]], 2);
+        assert_eq!(stacks.stacks[&[3u64][..]], 2);
+        assert_eq!((stacks.stacks.len(), stacks.lost), (2, 1));
+    }
+
+    #[test]
+    fn the_replay_scope_counts_the_work_and_names_who_called_out_of_the_exe() {
+        let frame = |name: &str, own: bool| (name.to_owned(), own);
+        let stacks = [
+            ReplayStack {
+                frames: vec![
+                    frame("NtWaitForAlertByThreadId", false),
+                    frame("pool::next", true),
+                ],
+                module: "ntdll.dll".to_owned(),
+                count: 6,
+            },
+            ReplayStack {
+                frames: vec![
+                    frame("nvwgf2umx.dll", false),
+                    frame("nvwgf2umx.dll", false),
+                    frame("draw::bind", true),
+                    frame("run_job", true),
+                ],
+                module: "nvwgf2umx.dll".to_owned(),
+                count: 3,
+            },
+            ReplayStack {
+                frames: vec![frame("draw::bind", true), frame("run_job", true)],
+                module: "simone.exe".to_owned(),
+                count: 1,
+            },
+        ];
+        let text = replay_lines(&stacks, 2).join("\n");
+        assert!(
+            text.contains("sampler: replay threads: 10 samples, 4 at work (40.0%)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("2 samples with a new stack did not fit"),
+            "{text}"
+        );
+        assert!(text.contains("sampler: modules of the leaf, replay threads (4 samples): nvwgf2umx.dll 75.0%, simone.exe 25.0%"), "{text}");
+        assert!(
+            text.contains("sampler: excl replay threads  1   75.0%       3  nvwgf2umx.dll"),
+            "{text}"
+        );
+        assert!(
+            text.contains("sampler: excl replay threads  2   25.0%       1  draw::bind"),
+            "{text}"
+        );
+        // In the stack once, however many of its frames a function has.
+        assert!(
+            text.contains("sampler: incl replay threads  1  100.0%       4  draw::bind"),
+            "{text}"
+        );
+        assert!(
+            text.contains("sampler: incl replay threads  3   75.0%       3  nvwgf2umx.dll"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "sampler: outside replay threads  1   75.0%       3  nvwgf2umx.dll <- draw::bind"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("pool::next"), "{text}");
+        assert_eq!(
+            replay_lines(&[], 0),
+            vec!["sampler: replay threads: no samples".to_owned()]
+        );
+    }
+
+    #[test]
+    fn the_replay_scope_names_who_allocates() {
+        let frame = |name: &str| (name.to_owned(), true);
+        let grow = |caller: &str, count| ReplayStack {
+            frames: vec![
+                frame("RtlAllocateHeap"),
+                frame("alloc::raw_vec::RawVecInner::finish_grow<alloc::alloc::Global>"),
+                frame("grow_one"),
+                frame(caller),
+                frame("run_job"),
+            ],
+            module: "ntdll.dll".to_owned(),
+            count,
+        };
+        let stacks = [grow("draw::bind", 1), grow("draw::stage", 3)];
+        let text = replay_lines(&stacks, 0).join("\n");
+        assert!(
+            text.contains(
+                "sampler: callers of RawVecInner::finish_grow (replay threads): 4 samples, 100.0% of the 4 at work"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "sampler: callers of RawVecInner::finish_grow (replay threads)  1   75.0%       3  grow_one <- draw::stage <- run_job"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "sampler: callers of RtlAllocateHeap (replay threads)  2   25.0%       1  alloc::raw_vec::RawVecInner::finish_grow<alloc::alloc::Global> <- grow_one <- draw::bind <- run_job"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("callers of memmove"), "{text}");
     }
 
     #[test]

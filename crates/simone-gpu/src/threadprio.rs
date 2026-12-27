@@ -32,8 +32,31 @@
 //! seconds, then not for as many, and so on. The frame trace says in each
 //! line which it was (`alt=1` or `alt=0`), so that one run compares the two
 //! at the same place and the same load.
+//!
+//! `SIMONE_RECORD_PRIORITY=above` (off unless asked): the title's record
+//! threads (`crate::threadgroups` knows them) run one step above the
+//! priority the title gave them, and at above normal at most ([`step_up`]).
+//! In a drive on a processor with six cores those threads were ready with no
+//! processor for two thirds of the time they could run, at the normal
+//! priority under the title's job threads and the replay pool. A step puts
+//! them beside those, not above them, and under every audio thread.
+//!
+//! `SIMONE_JOB_PRIORITY=normal` (off unless asked): the title's job threads
+//! run at the normal priority. A job thread is a thread for which the title
+//! asks "highest" (`SIMONE_TITLE_PRIORITY_CAP` holds that at above normal),
+//! that is no audio thread, records no list and submits none ([`job_level`],
+//! [`job_priority`], [`no_job`]). They then stand beside the title's record
+//! threads, which the frame waits for, and under the replay pool. A thread
+//! for which the title asks above normal, normal or less keeps that.
+//!
+//! `SIMONE_RECORD_ALTERNATE=<seconds>` and `SIMONE_SPLIT_ALTERNATE=<seconds>`
+//! (measurement tools, with `SIMONE_FRAME_TRACE`): as
+//! `SIMONE_REPLAY_ALTERNATE`, for the record threads' step and for the seats
+//! of the processor split (`crate::threadgroups`). One of the three
+//! alternates in a run ([`turn_of`]), and `alt=` in the frame trace is its.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 /// A thread priority that can be asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,23 +337,449 @@ impl Boosted {
     }
 }
 
-/// A frame of the title ended (`crate::frametrace`). With
-/// `SIMONE_REPLAY_ALTERNATE`: whether the priority switches apply from now
-/// on, and the pool threads take the priority of the new stretch when it
-/// changes. None without the switch.
+/// What alternates in a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    /// The replay pool's priority switches (`SIMONE_REPLAY_ALTERNATE`).
+    Replay,
+    /// The record threads' step (`SIMONE_RECORD_ALTERNATE`).
+    Record,
+    /// The seats of the processor split (`SIMONE_SPLIT_ALTERNATE`).
+    Split,
+}
+
+/// The one alternation of a run and its stretch, of those asked for (each
+/// with its stretch): the replay pool's, else the record threads', else the
+/// split's. Two that alternate at once would say nothing about either.
+fn turn_of(
+    replay: Option<std::time::Duration>,
+    record: Option<std::time::Duration>,
+    split: Option<std::time::Duration>,
+) -> Option<(Turn, std::time::Duration)> {
+    replay
+        .map(|stretch| (Turn::Replay, stretch))
+        .or(record.map(|stretch| (Turn::Record, stretch)))
+        .or(split.map(|stretch| (Turn::Split, stretch)))
+}
+
+/// The stretch the switch `name` asks for, if what it alternates is on
+/// (`usable`; `needs` names that).
+fn stretch_of(name: &str, usable: bool, needs: &str) -> Option<std::time::Duration> {
+    let value = std::env::var(name).ok();
+    let stretch = asked_stretch(value.as_deref()).unwrap_or_else(|text| {
+        tracing::warn!(
+            switch = name,
+            value = text,
+            "not a number of seconds from 0.5 to 600; no alternation"
+        );
+        None
+    })?;
+    if !usable {
+        tracing::warn!(
+            switch = name,
+            needs,
+            "what the switch alternates is not on; no alternation"
+        );
+        return None;
+    }
+    Some(stretch)
+}
+
+/// The alternation of this run ([`turn_of`]), read once, at the first
+/// frame.
+fn turn() -> Option<(Turn, std::time::Duration)> {
+    static TURN: std::sync::OnceLock<Option<(Turn, std::time::Duration)>> =
+        std::sync::OnceLock::new();
+    *TURN.get_or_init(|| {
+        let record = stretch_of(
+            "SIMONE_RECORD_ALTERNATE",
+            record_on(),
+            "SIMONE_RECORD_PRIORITY=above",
+        );
+        let split = stretch_of(
+            "SIMONE_SPLIT_ALTERNATE",
+            crate::threadgroups::split_on(),
+            "SIMONE_CPU_SPLIT with SIMONE_CPU_RESERVE",
+        );
+        let asked = [alternate().is_some(), record.is_some(), split.is_some()];
+        let turn = turn_of(alternate(), record, split);
+        if let Some((turn, stretch)) = turn {
+            if turn != Turn::Replay {
+                tracing::info!(
+                    ?turn,
+                    seconds = stretch.as_secs_f64(),
+                    "thread switches: what the turn names applies and does not apply in turns \
+                     (SIMONE_RECORD_ALTERNATE or SIMONE_SPLIT_ALTERNATE, a measurement tool; it \
+                     needs SIMONE_FRAME_TRACE)"
+                );
+            }
+            if asked.iter().filter(|&&asked| asked).count() > 1 {
+                tracing::warn!(
+                    ?turn,
+                    "more than one of SIMONE_REPLAY_ALTERNATE, SIMONE_RECORD_ALTERNATE and \
+                     SIMONE_SPLIT_ALTERNATE: one alternates in a run, the one the turn names; the \
+                     others always apply"
+                );
+            }
+        }
+        turn
+    })
+}
+
+/// The stretch of the run's alternation that is under way: 0 none (no
+/// alternation, or no frame yet), 1 one without what alternates, 2 one with
+/// it.
+static ARM: AtomicU8 = AtomicU8::new(0);
+
+/// With an alternation ([`turn_of`]): whether what alternates applies now.
+/// None without one, and before the first frame.
+pub(crate) fn arm() -> Option<bool> {
+    match ARM.load(Relaxed) {
+        0 => None,
+        arm => Some(arm == 2),
+    }
+}
+
+/// A frame of the title ended (`crate::frametrace`). With an alternation
+/// (`SIMONE_REPLAY_ALTERNATE`, `SIMONE_RECORD_ALTERNATE`,
+/// `SIMONE_SPLIT_ALTERNATE`): whether what alternates applies from now on,
+/// and the threads it reaches take what the new stretch gives them when it
+/// changes. None without such a switch.
 pub(crate) fn frame() -> Option<bool> {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let stretch = alternate()?;
+    let (turn, stretch) = turn()?;
     let applied = applies(
         START.get_or_init(std::time::Instant::now).elapsed(),
         stretch,
     );
-    let mut boosted = BOOSTED.lock().unwrap_or_else(|e| e.into_inner());
-    if boosted.applied != applied {
-        boosted.applied = applied;
-        boosted.refresh(None);
+    let arm = 1 + u8::from(applied);
+    if ARM.swap(arm, Relaxed) != arm {
+        match turn {
+            Turn::Replay => {
+                let mut boosted = BOOSTED.lock().unwrap_or_else(|e| e.into_inner());
+                if boosted.applied != applied {
+                    boosted.applied = applied;
+                    boosted.refresh(None);
+                }
+            }
+            Turn::Record => records_apply(applied),
+            Turn::Split => crate::threadgroups::seats_apply(applied),
+        }
     }
     Some(applied)
+}
+
+/// What `SIMONE_RECORD_PRIORITY` asks for: whether the title's record
+/// threads get a step (`above`, `1`, `on`), or the text that is no such
+/// word. `highest` is refused: a record thread above the title's job
+/// threads and beside the layer's audio threads is not a thing to try by a
+/// slip of the hand.
+fn record_asked(value: Option<&str>) -> Result<bool, String> {
+    match asked(value)? {
+        None | Some(Level::Normal) => Ok(false),
+        Some(Level::Above) => Ok(true),
+        Some(Level::Highest) => Err(value.unwrap_or_default().trim().to_owned()),
+    }
+}
+
+/// Whether the title's record threads get a step (`SIMONE_RECORD_PRIORITY`),
+/// read once.
+pub(crate) fn record_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("SIMONE_RECORD_PRIORITY").ok();
+        let on = record_asked(value.as_deref()).unwrap_or_else(|text| {
+            tracing::warn!(
+                value = text,
+                "SIMONE_RECORD_PRIORITY: none of normal and above; the record threads keep their \
+                 priority"
+            );
+            false
+        });
+        if on {
+            tracing::info!(
+                "record threads: each runs one step above the priority the title gave it, at \
+                 above normal at most (SIMONE_RECORD_PRIORITY=above)"
+            );
+        }
+        on
+    })
+}
+
+/// One step above the thread priority `base` (the system's numbers), and
+/// above normal at most: idle becomes lowest, lowest below normal, below
+/// normal normal, normal above normal. What is above normal already, and
+/// what is no level (the background mode's begin and end), stays.
+fn step_up(base: i32) -> i32 {
+    match base {
+        -15 => -2,
+        -2..=0 => base + 1,
+        _ => base,
+    }
+}
+
+/// What the host is given for a record thread whose priority by the title
+/// is `base`: a step more while the step applies (`applied`), else `base`.
+fn record_level(base: i32, applied: bool) -> i32 {
+    if applied { step_up(base) } else { base }
+}
+
+/// A record thread of the title: a handle of ours, its id, and the
+/// priority the title gave it.
+struct RecordThread {
+    thread: usize,
+    id: u32,
+    base: i32,
+}
+
+/// The record threads that are known, and whether the step applies now
+/// (`SIMONE_RECORD_ALTERNATE`; always without it).
+struct Records {
+    threads: Vec<RecordThread>,
+    applied: bool,
+}
+
+static RECORDS: Mutex<Records> = Mutex::new(Records {
+    threads: Vec::new(),
+    applied: true,
+});
+
+/// The thread that calls is a record thread of the title
+/// (`crate::threadgroups::recording`, at its first noted call): with
+/// `SIMONE_RECORD_PRIORITY` it takes its step, and it is known for the
+/// title's later requests ([`title_priority`]) and for the alternation.
+pub(crate) fn record_thread() {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetThreadPriority};
+    /// `THREAD_PRIORITY_ERROR_RETURN`.
+    const NOT_TOLD: i32 = 0x7fff_ffff;
+    if !record_on() {
+        return;
+    }
+    let Some(own) = crate::threadgroups::own_handle() else {
+        tracing::warn!("record threads: no handle of a record thread; it keeps its priority");
+        return;
+    };
+    // SAFETY: a handle of this thread, and no arguments.
+    let (told, id) = unsafe { (GetThreadPriority(own as HANDLE), GetCurrentThreadId()) };
+    let base = if told == NOT_TOLD { 0 } else { told };
+    let mut records = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    let level = record_level(base, records.applied);
+    if level != base {
+        set_native(own, level);
+    }
+    records.threads.push(RecordThread {
+        thread: own,
+        id,
+        base,
+    });
+    tracing::info!(
+        thread = id,
+        base,
+        level,
+        known = records.threads.len(),
+        "record threads: a record thread of the title is known; it runs at this level \
+         (SIMONE_RECORD_PRIORITY)"
+    );
+}
+
+/// The title asks the host for `priority` for its thread `id` (after the
+/// title's priority cap): what the host is to be given. For a record thread
+/// with `SIMONE_RECORD_PRIORITY`, `priority` is its priority by the title
+/// from now on, and the host gets a step more while the step applies.
+pub(crate) fn title_priority(id: u32, priority: i32) -> i32 {
+    if !record_on() {
+        return priority;
+    }
+    let mut records = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    let applied = records.applied;
+    match records.threads.iter_mut().find(|thread| thread.id == id) {
+        Some(thread) => {
+            thread.base = priority;
+            record_level(priority, applied)
+        }
+        None => priority,
+    }
+}
+
+/// A new thread has the id `id`: a record thread that had it has ended.
+pub(crate) fn record_gone(id: u32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    if !record_on() {
+        return;
+    }
+    let mut records = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    records.threads.retain(|thread| {
+        if thread.id == id {
+            // SAFETY: a handle [`record_thread`] made, closed once.
+            unsafe { CloseHandle(thread.thread as HANDLE) };
+        }
+        thread.id != id
+    });
+}
+
+/// With `SIMONE_RECORD_ALTERNATE` ([`frame`]): the record threads' step
+/// applies from now on, or it does not.
+fn records_apply(applied: bool) {
+    let mut records = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    if records.applied == applied {
+        return;
+    }
+    records.applied = applied;
+    for thread in &records.threads {
+        set_native(thread.thread, record_level(thread.base, applied));
+    }
+}
+
+/// What `SIMONE_JOB_PRIORITY` asks for: whether the title's job threads run
+/// at the normal priority, or the text that is no level they can have
+/// (`highest` is what `SIMONE_TITLE_PRIORITY_CAP=0` gives them).
+fn jobs_asked(value: Option<&str>) -> Result<bool, String> {
+    match asked(value)? {
+        None | Some(Level::Above) => Ok(false),
+        Some(Level::Normal) => Ok(true),
+        Some(Level::Highest) => Err(value.unwrap_or_default().trim().to_owned()),
+    }
+}
+
+/// Whether the title's job threads run at the normal priority
+/// (`SIMONE_JOB_PRIORITY`), read once.
+pub(crate) fn jobs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("SIMONE_JOB_PRIORITY").ok();
+        let on = jobs_asked(value.as_deref()).unwrap_or_else(|text| {
+            tracing::warn!(
+                value = text,
+                "SIMONE_JOB_PRIORITY: none of normal and above; the job threads keep their priority"
+            );
+            false
+        });
+        if on {
+            tracing::info!(
+                "job threads: the threads for which the title asks the highest priority run at \
+                 normal, but its audio, submit and record threads (SIMONE_JOB_PRIORITY=normal)"
+            );
+        }
+        on
+    })
+}
+
+/// What the host is given for a job thread that would have `held` without
+/// the switch: normal while the switch applies (`applied`), never more than
+/// `held`.
+fn job_level(held: i32, applied: bool) -> i32 {
+    if applied {
+        held.min(native(Level::Normal))
+    } else {
+        held
+    }
+}
+
+/// A job thread of the title: its id, and the priority it would have
+/// without `SIMONE_JOB_PRIORITY`.
+#[derive(Debug, PartialEq, Eq)]
+struct JobThread {
+    id: u32,
+    held: i32,
+}
+
+/// The job threads that are known.
+struct Jobs {
+    threads: Vec<JobThread>,
+}
+
+impl Jobs {
+    /// The title asks the highest priority for its thread `id`, which would
+    /// get `held`: what it gets as a job thread, and whether it is new here.
+    fn note(&mut self, id: u32, held: i32) -> (i32, bool) {
+        let level = job_level(held, true);
+        if let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == id) {
+            thread.held = held;
+            return (level, false);
+        }
+        self.threads.push(JobThread { id, held });
+        (level, true)
+    }
+
+    /// The thread `id` is no job thread (any more): what it had without the
+    /// switch, if it was one.
+    fn forget(&mut self, id: u32) -> Option<i32> {
+        let at = self.threads.iter().position(|thread| thread.id == id)?;
+        Some(self.threads.swap_remove(at).held)
+    }
+}
+
+static JOBS: Mutex<Jobs> = Mutex::new(Jobs {
+    threads: Vec::new(),
+});
+
+/// The title asks the highest priority for its thread `id`, which is no
+/// audio, record or submit thread and would get `held`: what the host is to
+/// be given with `SIMONE_JOB_PRIORITY`.
+pub(crate) fn job_priority(id: u32, held: i32) -> i32 {
+    // (An id the host would not say names no thread to know again.)
+    if !jobs_on() || id == 0 {
+        return held;
+    }
+    let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    let (level, new) = jobs.note(id, held);
+    if new {
+        tracing::info!(
+            thread = id,
+            held,
+            level,
+            known = jobs.threads.len(),
+            "job threads: a job thread of the title is known; it runs at this level \
+             (SIMONE_JOB_PRIORITY)"
+        );
+    }
+    level
+}
+
+/// The thread `id` is no job thread (any more): a new thread has its id, it
+/// is an audio thread, or the title asked another priority for it.
+pub(crate) fn job_gone(id: u32) {
+    if jobs_on() {
+        JOBS.lock().unwrap_or_else(|e| e.into_inner()).forget(id);
+    }
+}
+
+/// The calling thread of the title records or submits lists: a frame waits
+/// for it, so it is no job thread, and it gets back what it had without
+/// `SIMONE_JOB_PRIORITY`.
+pub(crate) fn no_job() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId};
+    if !jobs_on() {
+        return;
+    }
+    // SAFETY: no arguments; this thread's own pseudo handle.
+    let (id, own) = unsafe { (GetCurrentThreadId(), GetCurrentThread() as usize) };
+    let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(held) = jobs.forget(id) {
+        set_native(own, held);
+        tracing::info!(
+            thread = id,
+            held,
+            "job threads: a thread of the title records or submits lists, so it is no job \
+             thread; it has its priority back (SIMONE_JOB_PRIORITY)"
+        );
+    }
+}
+
+/// The thread of `handle` runs at `priority` (the system's number) from now
+/// on.
+fn set_native(handle: usize, priority: i32) {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::SetThreadPriority;
+    // SAFETY: a handle of a thread of this process that is open.
+    if unsafe { SetThreadPriority(handle as HANDLE, priority) } == 0 {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            priority,
+            "record and job threads: the thread priority could not be set"
+        );
+    }
 }
 
 /// The thread that calls is a replay pool thread: it takes the pool's
@@ -565,5 +1014,129 @@ mod tests {
     fn the_levels_rise_in_the_system_s_numbers() {
         assert!(native(Level::Normal) < native(Level::Above));
         assert!(native(Level::Above) < native(Level::Highest));
+    }
+
+    #[test]
+    fn the_record_switch_is_off_or_a_step_and_never_highest() {
+        for off in [None, Some(""), Some("normal"), Some("0"), Some(" off ")] {
+            assert_eq!(record_asked(off), Ok(false), "{off:?}");
+        }
+        for on in ["above", " Above ", "1", "on"] {
+            assert_eq!(record_asked(Some(on)), Ok(true), "{on}");
+        }
+        assert_eq!(record_asked(Some(" highest ")), Err("highest".to_owned()));
+        assert_eq!(record_asked(Some("2")), Err("2".to_owned()));
+        assert_eq!(record_asked(Some("realtime")), Err("realtime".to_owned()));
+    }
+
+    #[test]
+    fn a_record_thread_s_step_is_one_level_and_ends_at_above_normal() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST,
+            THREAD_PRIORITY_IDLE, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
+            THREAD_PRIORITY_TIME_CRITICAL,
+        };
+        assert_eq!(step_up(THREAD_PRIORITY_IDLE), THREAD_PRIORITY_LOWEST);
+        assert_eq!(
+            step_up(THREAD_PRIORITY_LOWEST),
+            THREAD_PRIORITY_BELOW_NORMAL
+        );
+        assert_eq!(
+            step_up(THREAD_PRIORITY_BELOW_NORMAL),
+            THREAD_PRIORITY_NORMAL
+        );
+        // What a record thread has: normal. The step is the title's job
+        // threads' level with the cap, and the replay pool's.
+        assert_eq!(
+            step_up(THREAD_PRIORITY_NORMAL),
+            THREAD_PRIORITY_ABOVE_NORMAL
+        );
+        assert_eq!(step_up(THREAD_PRIORITY_NORMAL), native(Level::Above));
+        // Above normal and more stay: never beside the audio threads.
+        for stays in [
+            THREAD_PRIORITY_ABOVE_NORMAL,
+            THREAD_PRIORITY_HIGHEST,
+            THREAD_PRIORITY_TIME_CRITICAL,
+            0x10000,
+            0x20000,
+        ] {
+            assert_eq!(step_up(stays), stays, "{stays}");
+        }
+        // A stretch without the step: what the title gave.
+        assert_eq!(record_level(THREAD_PRIORITY_NORMAL, true), 1);
+        assert_eq!(record_level(THREAD_PRIORITY_NORMAL, false), 0);
+        assert_eq!(record_level(THREAD_PRIORITY_HIGHEST, true), 2);
+    }
+
+    #[test]
+    fn the_job_switch_is_off_or_normal_and_never_highest() {
+        for off in [None, Some(""), Some("above"), Some("1"), Some(" on ")] {
+            assert_eq!(jobs_asked(off), Ok(false), "{off:?}");
+        }
+        for on in ["normal", " Normal ", "0", "off"] {
+            assert_eq!(jobs_asked(Some(on)), Ok(true), "{on}");
+        }
+        assert_eq!(jobs_asked(Some(" highest ")), Err("highest".to_owned()));
+        assert_eq!(jobs_asked(Some("idle")), Err("idle".to_owned()));
+    }
+
+    #[test]
+    fn a_job_thread_runs_at_normal_and_never_above_what_it_had() {
+        // Above normal (with the title's priority cap), and highest (without).
+        assert_eq!(job_level(1, true), 0);
+        assert_eq!(job_level(2, true), 0);
+        // Never raised, and as before where the switch does not apply.
+        assert_eq!(job_level(-1, true), -1);
+        assert_eq!(job_level(1, false), 1);
+        // The replay pool stays above it.
+        assert!(job_level(2, true) < native(REPLAY_DEFAULT));
+    }
+
+    #[test]
+    fn a_job_thread_is_known_once_and_gets_back_what_it_had() {
+        let mut jobs = Jobs {
+            threads: Vec::new(),
+        };
+        assert_eq!(jobs.note(7, 1), (0, true));
+        assert_eq!(jobs.note(9, 1), (0, true));
+        // A second request for a known thread: the later one counts.
+        assert_eq!(jobs.note(7, 2), (0, false));
+        assert_eq!(jobs.threads.len(), 2);
+        // Thread 7 submits lists: no job thread any more, once.
+        assert_eq!(jobs.forget(7), Some(2));
+        assert_eq!(jobs.forget(7), None);
+        assert_eq!(jobs.threads, [JobThread { id: 9, held: 1 }]);
+    }
+
+    #[test]
+    fn one_alternation_runs_in_a_run() {
+        use std::time::Duration;
+        let (a, b, c) = (
+            Some(Duration::from_secs(1)),
+            Some(Duration::from_secs(2)),
+            Some(Duration::from_secs(3)),
+        );
+        assert_eq!(turn_of(None, None, None), None);
+        assert_eq!(
+            turn_of(a, None, None),
+            Some((Turn::Replay, Duration::from_secs(1)))
+        );
+        assert_eq!(
+            turn_of(None, b, None),
+            Some((Turn::Record, Duration::from_secs(2)))
+        );
+        assert_eq!(
+            turn_of(None, None, c),
+            Some((Turn::Split, Duration::from_secs(3)))
+        );
+        // More than one asked for: the replay pool's, else the record threads'.
+        assert_eq!(
+            turn_of(a, b, c),
+            Some((Turn::Replay, Duration::from_secs(1)))
+        );
+        assert_eq!(
+            turn_of(None, b, c),
+            Some((Turn::Record, Duration::from_secs(2)))
+        );
     }
 }

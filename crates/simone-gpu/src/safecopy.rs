@@ -82,6 +82,22 @@ unsafe extern "C" {
     static simone_read_in_place_fault: u8;
 }
 
+/// [`simone_read_in_place`], timed for the cost lines when the tool is on
+/// (`crate::replaycost`).
+///
+/// # Safety
+/// As [`simone_read_in_place`]: `dst` is mapped writable memory of `len`
+/// bytes, and the handler is installed ([`install`]).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> u32 {
+    let timed = crate::replaycost::copy_begin();
+    // SAFETY: as the caller says.
+    let failed = unsafe { simone_read_in_place(dst, src, len) };
+    crate::replaycost::copy_end(timed, len);
+    failed
+}
+
 #[cfg(target_arch = "x86_64")]
 fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS};
@@ -276,7 +292,7 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
         install();
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
-        unsafe { simone_read_in_place(dst, src, len) == 0 }
+        unsafe { copy(dst, src, len) == 0 }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -321,7 +337,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             // bytes; the source is committed readable memory of the
             // title's for the run (a fault goes to the failure return).
             let done = crate::vmcalls::timed(
-                || unsafe { simone_read_in_place(dst, src, len) } == 0,
+                || unsafe { copy(dst, src, len) } == 0,
                 |_| crate::vmcalls::Vm::ReadInPlace,
             );
             step_read(if done { how::HEAPS } else { how::FAULTED });
@@ -354,7 +370,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // hand, or shown by views the runtime mapped committed, and stay
         // committed while `_held` is held.
         let done = crate::vmcalls::timed(
-            || unsafe { simone_read_in_place(dst, src, len) } == 0,
+            || unsafe { copy(dst, src, len) } == 0,
             |_| crate::vmcalls::Vm::ReadInPlace,
         );
         step_read(if done { taken } else { how::FAULTED });
@@ -364,5 +380,38 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_page_that_is_not_there_fails_the_copy_and_does_not_fault() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        // SAFETY: two pages of our own: the first readable, the second reserved only.
+        unsafe {
+            let base =
+                VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            assert!(!VirtualAlloc(base.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+            base.write_bytes(7, PAGE);
+            let mut into = vec![0u8; 2 * PAGE];
+            for (back, len) in [(200, 400), (1, 3), (0, 1)] {
+                assert!(
+                    !copy_known(base.add(PAGE - back), into.as_mut_ptr(), len),
+                    "{len} bytes, {back} there"
+                );
+            }
+            // What is there is read.
+            assert!(copy_known(base.add(PAGE - 300), into.as_mut_ptr(), 300));
+            assert!(into[..300].iter().all(|&b| b == 7));
+            VirtualFree(base.cast(), 0, MEM_RELEASE);
+        }
     }
 }

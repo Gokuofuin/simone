@@ -51,7 +51,6 @@ use std::time::{Duration, Instant};
 use crate::cardzones::Mark;
 use crate::host::HostList;
 use crate::pipeline::host::HostPipeline;
-use windows::core::Interface;
 
 /// Seconds between two reports for `SIMONE_GPU_PASSES=1`.
 const DEFAULT_SECONDS: u64 = 10;
@@ -105,6 +104,13 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 #[inline]
 pub(crate) fn frame() {
     FRAME.fetch_add(1, Relaxed);
+}
+
+/// The presents so far (0 with the passes off): the frame that is recorded
+/// now, for the probe's arms (`crate::order`).
+#[inline]
+pub(crate) fn frame_now() -> u64 {
+    FRAME.load(Relaxed)
 }
 
 /// Passes not taken since the last report because their list was full.
@@ -190,6 +196,11 @@ pub(crate) struct PassInfo {
     programs: Vec<Program>,
     /// Calls of pipelines past [`PROGRAMS_PER_PASS`].
     others: u32,
+    /// With the probe (`crate::order`, `SIMONE_SYNC_PROBE`), for a pass of a
+    /// phase it watches: the arm the pass was recorded in, and the calls of
+    /// the pass with a barrier of the probe's in front.
+    arm: Option<crate::order::Arm>,
+    points: u32,
 }
 
 fn hash_of(parts: &[&[u8]]) -> u64 {
@@ -233,6 +244,8 @@ impl PassInfo {
             copies: 0,
             programs: Vec::new(),
             others: 0,
+            arm: None,
+            points: 0,
         }
     }
 
@@ -288,20 +301,30 @@ fn key_of(kind: Kind, what: u64, scope: Option<&'static str>) -> u64 {
 /// call is counted in its pass, and a new pass begins when the kind, the
 /// targets (`targets_key`) or the title's phase are not the open pass's.
 /// `targets` makes the key's text, only when a pass begins.
+///
+/// With the probe (`crate::order`, `SIMONE_SYNC_PROBE`), a call of a phase it
+/// watches is in a pass of the probe's arm (a pass ends where the arm
+/// changes). Whether the caller records the probe's barrier in front of the
+/// call: the call is then counted as one with a barrier.
 pub(crate) fn bind(
     list: &HostList,
     p: &HostPipeline,
     compute: bool,
     targets_key: u64,
     targets: impl FnOnce() -> String,
-) {
+) -> bool {
     let scope = crate::cardzones::scope();
     let (kind, what, count) = if compute {
         (Kind::Compute, 0, Count::Dispatch)
     } else {
         (Kind::Draws, targets_key, Count::Draw)
     };
-    let id = p.pso.as_raw() as usize;
+    let probed = crate::order::probe_call(scope, compute);
+    // (The arm in the key: 0 with no probe, so the keys are as before.)
+    let what = what ^ probed.map_or(0, |(arm, _)| (arm as u64 + 1) << 48);
+    // The pipeline's own number for the run (`crate::pipeline::release::Slot::id`).
+    let id = p.pso.id();
+    let mut point = false;
     crate::cardzones::pass(
         list,
         key_of(kind, what, scope),
@@ -312,13 +335,21 @@ pub(crate) fn bind(
                 Cow::Owned(targets())
             };
             let first = compute.then(|| crate::cardzones::last_program(p));
-            (
-                Cow::Borrowed(kind.label()),
-                PassInfo::new(kind, desc, scope, first),
-            )
+            let mut info = PassInfo::new(kind, desc, scope, first);
+            info.arm = probed.map(|(arm, _)| arm);
+            (Cow::Borrowed(kind.label()), info)
         },
-        |info| info.note(count, Some((id, || crate::cardzones::last_program(p)))),
+        |info| {
+            info.note(count, Some((id, || crate::cardzones::last_program(p))));
+            // (Only in a pass of the probe's: a list with no room for the
+            // pass's mark has the call in another pass, with no barrier.)
+            if info.arm.is_some() && probed.is_some_and(|(_, point)| point) {
+                info.points += 1;
+                point = true;
+            }
+        },
     );
+    point
 }
 
 /// After an indirect execution was prepared: the call that `bind` counted
@@ -536,6 +567,9 @@ pub(crate) fn landed(queue: usize, marks: &[Mark], t: &[u64]) {
         if !q.started || q.frame != info.frame {
             if q.started {
                 q.span_ticks += q.hi.saturating_sub(q.lo);
+                if queue == crate::queues::GRAPHICS {
+                    crate::order::probe_span(q.frame, q.hi.saturating_sub(q.lo));
+                }
             }
             // The graphics queue's frames bound the window.
             if queue == crate::queues::GRAPHICS
@@ -552,6 +586,11 @@ pub(crate) fn landed(queue: usize, marks: &[Mark], t: &[u64]) {
         } else {
             q.lo = q.lo.min(from);
             q.hi = q.hi.max(to);
+        }
+        if let Some(arm) = info.arm {
+            let calls: u64 = [info.draws, info.dispatches, info.indirects].map(u64::from).iter().sum();
+            let compute = info.kind == Kind::Compute;
+            crate::order::probe_pass(queue, arm, compute, ticks, calls, u64::from(info.points));
         }
         let q = &mut w.queues[queue];
         *q.seen.entry(info.sig).or_insert(0) += 1;

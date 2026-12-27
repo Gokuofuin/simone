@@ -89,6 +89,29 @@ fn block() -> usize {
     unsafe { ((array + TLS_SLOT.load(Ordering::Relaxed)) as *const usize).read() }
 }
 
+/// Whether the calling thread is a recording thread of the title: the flag
+/// byte of its block is 1, and not because an added run of a setter is
+/// under way on it ([`pass`], which sets the byte on other threads for the
+/// run). False before [`replay_bytes`] says where the byte is, and on a
+/// thread without a block of the title.
+pub fn recording_thread() -> bool {
+    let flag_at = FLAG_AT.load(Ordering::Relaxed);
+    if flag_at == 0 || FAKED.get() {
+        return false;
+    }
+    let array: usize;
+    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
+    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    if array == 0 {
+        return false;
+    }
+    // SAFETY: the array has a slot for every TLS index of the process.
+    let block = unsafe { ((array + TLS_SLOT.load(Ordering::Relaxed)) as *const usize).read() };
+    // SAFETY: the title's TLS block of this thread, at the offset of the
+    // title's flag byte.
+    block != 0 && unsafe { ((block + flag_at) as *const u8).read() } == 1
+}
+
 /// Called by the thunk with the flag 0, before the function's first run:
 /// how many more runs follow it.
 extern "C" fn begin(entry: *const Entry) -> u32 {

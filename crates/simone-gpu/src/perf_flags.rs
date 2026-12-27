@@ -41,6 +41,15 @@ pub(crate) fn opt_early_copies() -> bool {
     env_bool(&ON, "SIMONE_OPT_EARLY_COPIES", "early copy-queue send at the start of a submission")
 }
 
+/// A noted list call (`crate::list`'s `deferred`) takes one lock for the
+/// stream and for the state of its cuts. Off: it takes a second lock for the
+/// state of the cuts, as before (for a measurement of old against new).
+#[inline]
+pub(crate) fn opt_note_lock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "SIMONE_OPT_NOTE_LOCK", "one lock for each noted list call")
+}
+
 /// Whether to install the title's native fence wait detour on supported builds.
 pub fn opt_fence_wait() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -144,6 +153,61 @@ pub(crate) fn heap_pass_batch() -> bool {
 pub(crate) fn opt_stand_one_read() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "SIMONE_OPT_STAND_ONE_READ", "table list builds read each record once")
+}
+
+/// An ask of the bind path for the fed heap's one host copy
+/// (`draw::Memo::find`) names the copy with no reference taken
+/// (`crate::lent`): the copy is never let go, and its reference count is on
+/// a line of memory that every replay thread reads. `SIMONE_FED_BORROW=0`
+/// takes a reference at each ask, as before. (`crate::cutab` gives the old
+/// path in turns.)
+#[inline]
+pub(crate) fn fed_borrow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "SIMONE_FED_BORROW", "the fed heap's copy named with no reference taken")
+        && !crate::cutab::old(crate::cutab::Cut::FedBorrow)
+}
+
+/// The counts of draws, dispatches and table entries that every replay
+/// thread adds to are in a stripe for each thread (`crate::stripes`).
+/// `SIMONE_STRIPED_COUNTS=0` keeps all threads on one shared counter, as
+/// before. Read at each thread's first add.
+#[inline]
+pub(crate) fn striped_counts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "SIMONE_STRIPED_COUNTS", "the draw path's counts in a stripe for each thread")
+}
+
+/// A title texture's host copy, once made, is found with no lock, and a use
+/// that only names it takes no reference (`resource::hosted_ref`).
+/// `SIMONE_HOSTED_ONCE=0` takes the resource's lock at each ask and a
+/// reference for each use, as before. (`crate::cutab` gives the old path in
+/// turns.)
+#[inline]
+pub(crate) fn hosted_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "SIMONE_HOSTED_ONCE", "a texture's host copy found with no lock")
+        && !crate::cutab::old(crate::cutab::Cut::HostedOnce)
+}
+
+/// The state carried across the cuts of a list that is recorded and cut at
+/// once (`list::deferred`, `SIMONE_DEFER_RECORD=stream`) keeps the room of
+/// its vectors from one recording to the next, and the commands of a cut are
+/// written straight into the stream that takes its place.
+/// `SIMONE_CARRY_KEPT=0` makes a new one for each recording, as before.
+#[inline]
+pub(crate) fn carry_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "SIMONE_CARRY_KEPT", "the record path's carried state keeps its room")
+}
+
+/// The hash of a placed view's shape takes two words at a time
+/// (`descriptor::shapehash`), read one time for the run.
+/// `SIMONE_SHAPE_PAIRS=0` takes them one by one, as before.
+#[inline]
+pub(crate) fn shape_pairs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "SIMONE_SHAPE_PAIRS", "a placed view's shape hashed two words at a time")
 }
 
 /// Whether `SIMONE_LAZY_ENTRIES` is on: `1` or `on` (any case). Unset, `0`,

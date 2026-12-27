@@ -106,6 +106,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR, s};
 
 use crate::askwhy::{Ask, Who};
+use crate::heaps::Life;
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
@@ -304,7 +305,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
         }
         None => {
             crate::sparse::whole(Class::Positions);
-            buffer(size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, WHAT)?
+            buffer(size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, WHAT, Life::Stays)?
         }
     };
     crate::host::name(&pool, || "host ray tracing: the positions' pool".into());
@@ -549,9 +550,14 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
         info.ResultDataMaxSizeInBytes,
         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         "ray tracing structure",
+        Life::Stays,
     )?;
-    let scratch =
-        buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
+    let scratch = buffer(
+        info.ScratchDataSizeInBytes.max(256),
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        "ray tracing scratch",
+        Life::Frame,
+    )?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
@@ -573,17 +579,26 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
 
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
 /// `crate::host::note_buffer` logs it. Counted as ray tracing's (`crate::hostmem`): every
-/// caller is.
+/// caller is. `life`: how long it stays, for the heap it is cut from (`crate::heaps`, "Pools by
+/// life"): a build's scratch, decoded inputs and instances go with their list
+/// ([`Life::Frame`]), a structure stays as its model does ([`Life::Structures`]) or for the
+/// run ([`Life::Stays`]).
 #[track_caller]
-fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
+fn buffer(
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    what: &'static str,
+    life: Life,
+) -> Option<ID3D12Resource> {
     let host = host()?;
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
     // instance arrays are written before the build reads them.
-    if let Some(made) = crate::heaps::buffer(
+    if let Some(made) = crate::heaps::buffer_of(
         &host.device,
         crate::heaps::Kind::Card,
         crate::hostmem::Pool::RayTracing,
+        life,
         size.max(256).next_multiple_of(256),
         state,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -1478,7 +1493,7 @@ fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID
                 if reserved {
                     crate::sparse::whole(Class::Structures);
                 }
-                (buffer(size, STATE, what)?, None)
+                (buffer(size, STATE, what, Life::Structures)?, None)
             }
         };
         // SAFETY: a live buffer.
@@ -2983,7 +2998,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0
-        && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
+        && let Some(out) = buffer(
+            decoded,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            "ray tracing decoded inputs",
+            Life::Frame,
+        )
     {
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
@@ -3051,8 +3071,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
-        else {
+        let Some(out) = buffer(
+            u64::from(job.count) * 64,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            "ray tracing instances",
+            Life::Frame,
+        ) else {
             continue;
         };
         let live = live();
@@ -3357,7 +3381,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let scratch = if scratch_len == 0 {
         None
     } else {
-        let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
+        let Some(scratch) = buffer(
+            scratch_len,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            "ray tracing scratch",
+            Life::Frame,
+        ) else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, _) in &descs {

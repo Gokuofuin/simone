@@ -1983,6 +1983,7 @@ fn wake_decoder() {
         let spawned = std::thread::Builder::new()
             .name("simone XMA decoder".into())
             .spawn(move || {
+                simone_gpu::threadgroups::enter(simone_gpu::threadgroups::Group::Xma);
                 flush_denormals_on_this_thread();
                 #[cfg(windows)]
                 if priority != 0 {

@@ -60,8 +60,24 @@
 //! (`GetSystemInfo`, `GetNativeSystemInfo`, `GetActiveProcessorCount`) are
 //! answered from the mask ([`GetSystemInfo`]).
 //!
+//! `SIMONE_CPU_SPLIT=<n>` (with the reserve; off unless asked) keeps the
+//! reserve with CPU sets in place of the mask ([`reserve_cpu`],
+//! `simone_gpu::threadgroups`): the process keeps the machine's processors
+//! in its affinity mask, its threads run on the title's processors unless
+//! they say otherwise, and the layer's threads that no frame waits for may
+//! use `n` logical processors of the reserved cores. What the title and the
+//! pools count is the title's processors all the same
+//! (`simone_core::cpu::set_title_view`, [`GetProcessAffinityMask`]), and a
+//! mask of the title that names a processor outside them is refused as the
+//! host refused it with the mask ([`outside_view`]).
+//!
 //! `SIMONE_TITLE_PRIORITY_CAP` holds the priorities the title gives its
 //! threads at above normal at most ([`SetThreadPriority`]).
+//!
+//! The title's threads are noted by group for `simone_gpu::threadgroups`
+//! (`SIMONE_THREAD_STATS`, `SIMONE_RECORD_PRIORITY`, `SIMONE_JOB_PRIORITY`)
+//! where this module sees them: as each is created ([`CreateThread`], [`title_thread`]) and by the
+//! priority the title asks for it ([`asked_group`]).
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -193,7 +209,15 @@ fn reserve_mask(cores: &[u64], allowed: u64, reserve: usize) -> Option<Reserve> 
 pub fn reserve_cpu() {
     let value = std::env::var("SIMONE_CPU_RESERVE").ok();
     let reserve = match parse_reserve(value.as_deref()) {
-        Ok(0) => return,
+        Ok(0) => {
+            if simone_gpu::threadgroups::split_asked().is_some() {
+                tracing::warn!(
+                    "SIMONE_CPU_SPLIT: no processors are left out (SIMONE_CPU_RESERVE), so there is nothing to \
+                     split"
+                );
+            }
+            return;
+        }
         Ok(n) => n,
         Err(text) => {
             tracing::warn!(
@@ -225,6 +249,29 @@ pub fn reserve_cpu() {
         );
         return;
     };
+    if let Some(most) = simone_gpu::threadgroups::split_asked() {
+        match simone_gpu::threadgroups::split(r.mask, r.left_out, most) {
+            Ok(service) => {
+                // What the title and the pools count: the title's processors.
+                simone_core::cpu::set_title_view(r.mask);
+                tracing::info!(
+                    asked = reserve,
+                    cores_left_out = r.cores,
+                    title = listed(r.mask),
+                    service = listed(service),
+                    untouched = listed(r.left_out & !service),
+                    "SIMONE_CPU_SPLIT: the process's threads run on the title's processors (CPU sets, not the \
+                     affinity mask); the layer's threads that no frame waits for may use the service processors; \
+                     the untouched ones get no thread of the process"
+                );
+                return;
+            }
+            Err(why) => tracing::warn!(
+                why,
+                "SIMONE_CPU_SPLIT: no split; the affinity mask leaves the processors out as without the switch"
+            ),
+        }
+    }
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let set = host!("kernel32.dll", "SetProcessAffinityMask": extern "system" fn(*mut c_void, usize) -> i32);
     if set(process, r.mask as usize) == 0 {
@@ -289,6 +336,40 @@ pub extern "system" fn GetActiveProcessorCount(group: u16) -> u32 {
         Some((_, count)) if u64::from(host) <= 64 => count,
         _ => host,
     }
+}
+
+/// `GetProcessAffinityMask`: the host's answer, and for this process with
+/// the processor split (`SIMONE_CPU_SPLIT`) the title's processors as the
+/// process's mask: what the host answered with the mask that the split
+/// replaces. A title that places threads by this mask then stays on those.
+pub extern "system" fn GetProcessAffinityMask(process: *mut c_void, mask: *mut usize, system: *mut usize) -> i32 {
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let done = get(process, mask, system);
+    let view = simone_core::cpu::title_view();
+    let own = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    if done != 0 && view != 0 && process == own && !mask.is_null() {
+        // SAFETY: the host has just written the mask there.
+        unsafe { mask.write_unaligned(simone_core::cpu::viewed(mask.read_unaligned() as u64, view) as usize) };
+    }
+    done
+}
+
+/// Whether a thread's `mask` names a processor that the title may not have
+/// with the processor split (`view`: the title's processors; 0: no split).
+/// With the affinity mask the host refused such a mask itself (a thread's
+/// mask must lie in its process's). With the split the process's mask is
+/// the machine's, so the host would take it, and a mask of reserved
+/// processors alone would put the thread there against the CPU sets.
+fn outside_view(mask: u64, view: u64) -> bool {
+    view != 0 && mask & !view != 0
+}
+
+/// Refuses a thread's mask as the host does ([`outside_view`]): the last
+/// error is `ERROR_INVALID_PARAMETER`.
+fn refuse_mask() {
+    /// `ERROR_INVALID_PARAMETER`.
+    const INVALID_PARAMETER: u32 = 87;
+    host!("kernel32.dll", "SetLastError": extern "system" fn(u32))(INVALID_PARAMETER);
 }
 
 /// `RelationProcessorCore`.
@@ -404,6 +485,8 @@ fn mode() -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
+    // (The thread groups' sums and the look for the host's background threads.)
+    simone_gpu::threadgroups::start();
     if bound_to().is_some() {
         simone_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
@@ -432,6 +515,8 @@ fn chosen() -> Option<usize> {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
+    // (With the processor split, the title's processors: the process's mask is the machine's then.)
+    let allowed = simone_core::cpu::viewed(allowed as u64, simone_core::cpu::title_view()) as usize;
     // (Inside what the process was started with.)
     let wanted = better & allowed as u64;
     if wanted == 0 || wanted == allowed as u64 {
@@ -485,6 +570,7 @@ fn current_thread() -> *mut c_void {
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run (the module's text). Called first by such a thread.
 pub fn title_thread() {
+    simone_gpu::threadgroups::title_thread();
     bind(current_thread(), Side::Title);
 }
 
@@ -528,7 +614,8 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    if bound_to().is_none() {
+    let counted = simone_gpu::threadgroups::counted();
+    if bound_to().is_none() && !counted {
         return create(attributes, stack, start, parameter, flags, id);
     }
     let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
@@ -536,6 +623,10 @@ pub extern "system" fn CreateThread(
         return thread;
     }
     bind(thread, Side::Title);
+    if counted {
+        // (Before it runs: what it is seen to be later is not lost to this note.)
+        simone_gpu::threadgroups::note_new(thread_id(thread), simone_gpu::threadgroups::Group::Title);
+    }
     if flags & CREATE_SUSPENDED == 0 {
         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
     }
@@ -557,8 +648,17 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
             });
             bound
         }
+        None if outside_view(mask as u64, simone_core::cpu::title_view()) => {
+            refuse_mask();
+            0
+        }
         None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
     }
+}
+
+/// The id of `thread` (0: the host would not say).
+fn thread_id(thread: *mut c_void) -> u32 {
+    host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread)
 }
 
 fn host_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
@@ -652,6 +752,17 @@ pub extern "system" fn SetThreadGroupAffinity(
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
     let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
+    // (With the processor split: a mask the host refused with the affinity mask is refused here.)
+    let view = simone_core::cpu::title_view();
+    let host_mask = match placed {
+        Placed::AsItIs => Some(asked.mask as u64),
+        Placed::Host(mask) => Some(mask),
+        Placed::Dropped => None,
+    };
+    if asked.group == 0 && host_mask.is_some_and(|mask| outside_view(mask, view)) {
+        refuse_mask();
+        return 0;
+    }
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),
         Placed::Host(mask) => {
@@ -702,16 +813,48 @@ const CAP_PROCESSORS: usize = 12;
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
     if !priority_cap() {
-        return set(thread, priority);
+        return set(thread, grouped(thread, priority, priority));
     }
     let mut audio = false;
     let held = held(priority, || {
-        let id = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32);
-        audio = is_exempt_in(&AUDIO_THREAD_IDS, id(thread));
+        audio = is_exempt_in(&AUDIO_THREAD_IDS, thread_id(thread));
         audio
     });
     count_priority(priority, held, audio);
-    set(thread, held)
+    set(thread, grouped(thread, priority, held))
+}
+
+/// The group a thread of the title is seen to be of by the priority the
+/// title asks for it (`simone_gpu::threadgroups`): time critical is its
+/// audio mixer's level, as are the title's audio threads whatever they ask
+/// (`audio`, [`exempt_audio_thread`]); highest (and the levels between) is
+/// what it lifts its job threads to. Another request says nothing.
+fn asked_group(asked: i32, audio: bool) -> Option<simone_gpu::threadgroups::Group> {
+    use simone_gpu::threadgroups::Group;
+    if asked == TIME_CRITICAL || (audio && (ABOVE_NORMAL..TIME_CRITICAL).contains(&asked)) {
+        Some(Group::Urgent)
+    } else if asked > ABOVE_NORMAL && asked < TIME_CRITICAL {
+        Some(Group::Jobs)
+    } else {
+        None
+    }
+}
+
+/// With the thread groups in use (`simone_gpu::threadgroups::counted`): the
+/// title's thread is noted by what it `asked` ([`asked_group`]), and the
+/// priority the host is given in place of `held` is a record thread's with
+/// `SIMONE_RECORD_PRIORITY`, or a job thread's with `SIMONE_JOB_PRIORITY`.
+/// Without them: `held`, at the cost of one check.
+fn grouped(thread: *mut c_void, asked: i32, held: i32) -> i32 {
+    if !simone_gpu::threadgroups::counted() {
+        return held;
+    }
+    let id = thread_id(thread);
+    let group = asked_group(asked, is_exempt_in(&AUDIO_THREAD_IDS, id));
+    if let Some(group) = group {
+        simone_gpu::threadgroups::note(id, group);
+    }
+    simone_gpu::threadgroups::title_priority(id, group, held)
 }
 
 /// What a request of the title for `priority` is held at under the cap:
@@ -746,6 +889,7 @@ static AUDIO_THREAD_IDS: [std::sync::atomic::AtomicU32; AUDIO_THREADS] =
 // (Its caller is compiled only for a Windows build that is not a test.)
 #[cfg_attr(any(test, not(windows)), allow(dead_code))]
 pub(crate) fn exempt_audio_thread(id: u32) -> bool {
+    simone_gpu::threadgroups::audio_thread(id);
     exempt_in(&AUDIO_THREAD_IDS, id)
 }
 
@@ -898,6 +1042,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(GetSystemInfo),
             hle_export!(GetNativeSystemInfo),
             hle_export!(GetActiveProcessorCount),
+            hle_export!(GetProcessAffinityMask),
             hle_export!(SetThreadPriority),
         ],
     }
@@ -968,6 +1113,50 @@ mod tests {
         assert!(!exempt_in(&table, 999));
         assert!(!is_exempt_in(&table, 999));
         assert!(is_exempt_in(&table, 4));
+    }
+
+    /// The processor split on a six-core processor: the title's processors
+    /// are 0 to 9, and the process's mask is the machine's.
+    #[test]
+    fn a_mask_outside_the_title_s_processors_is_refused_with_the_split() {
+        let view = 0x3ff;
+        // Inside the title's processors: passed on.
+        assert!(!outside_view(0x3ff, view));
+        assert!(!outside_view(0x1, view));
+        // A reserved processor alone, or beside the title's: refused, as the host refused it with the mask.
+        assert!(outside_view(0x400, view));
+        assert!(outside_view(0xc00, view));
+        assert!(outside_view(0xfff, view));
+        // No split: the host decides.
+        assert!(!outside_view(0xfff, 0));
+        assert!(!outside_view(0x400, 0));
+    }
+
+    #[test]
+    fn a_thread_of_the_title_is_grouped_by_the_priority_it_asks_for() {
+        use simone_gpu::threadgroups::Group;
+        // Time critical: the audio mixer's level.
+        assert_eq!(asked_group(15, false), Some(Group::Urgent));
+        // Highest and the levels a realtime class has: the job threads.
+        assert_eq!(asked_group(2, false), Some(Group::Jobs));
+        assert_eq!(asked_group(14, false), Some(Group::Jobs));
+        // An audio thread of the title is no job thread.
+        assert_eq!(asked_group(2, true), Some(Group::Urgent));
+        assert_eq!(asked_group(1, true), Some(Group::Urgent));
+        // What says nothing: above normal and lower, and the background mode.
+        for asked in [1, 0, -1, -2, -15, 0x10000, 0x20000] {
+            assert_eq!(asked_group(asked, false), None, "{asked}");
+        }
+        assert_eq!(asked_group(0, true), None);
+    }
+
+    /// The title's `GetProcessAffinityMask` import resolves to this module's.
+    #[test]
+    fn the_title_s_process_mask_import_is_ours() {
+        let ours = GetProcessAffinityMask as *const () as usize;
+        for dll in ["kernel32.dll", "KERNELBASE.dll"] {
+            assert_eq!(crate::registry::lookup(dll, "GetProcessAffinityMask"), Some(ours), "{dll}");
+        }
     }
 
     #[test]

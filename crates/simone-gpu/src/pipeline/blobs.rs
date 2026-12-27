@@ -531,6 +531,37 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 
+/// What the calls of [`pipeline`] on this thread took since the last [`take_took`]
+/// (`super::release`: the split of a pipeline made again).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Took {
+    /// Reading the blob, from the writer's queue or from disk.
+    pub(crate) read_us: u64,
+    /// In the driver's creation, with the blob and without.
+    pub(crate) driver_us: u64,
+    /// The driver had no blob it could use, and compiled.
+    pub(crate) no_blob: bool,
+}
+
+thread_local! {
+    static TOOK: std::cell::Cell<Took> = const { std::cell::Cell::new(Took { read_us: 0, driver_us: 0, no_blob: false }) };
+}
+
+/// This thread's [`Took`], which starts again.
+pub(crate) fn take_took() -> Took {
+    TOOK.take()
+}
+
+/// Adds to this thread's [`Took`].
+fn took(read: Duration, driver: Duration, no_blob: bool) {
+    let was = TOOK.get();
+    TOOK.set(Took {
+        read_us: was.read_us + read.as_micros() as u64,
+        driver_us: was.driver_us + driver.as_micros() as u64,
+        no_blob: was.no_blob || no_blob,
+    });
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case.
@@ -546,13 +577,16 @@ pub(crate) fn pipeline(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match read(name) {
+    let found = read(name);
+    took(began.elapsed(), Duration::ZERO, false);
+    let (found, replace) = match found {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
                 create(Some(&blob))
             };
+            took(Duration::ZERO, created.elapsed(), false);
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
@@ -606,6 +640,7 @@ pub(crate) fn pipeline(
         let _call = call("make", name);
         create(None)?
     };
+    took(Duration::ZERO, created.elapsed(), true);
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
@@ -678,6 +713,7 @@ fn send(job: Job) -> bool {
     let writer = WRITER.get_or_init(|| {
         let (sender, jobs) = channel::<Job>();
         let spawned = std::thread::Builder::new().name("simone-pipeline-blobs".into()).spawn(move || {
+            crate::threadgroups::enter(crate::threadgroups::Group::Service);
             // Below the title's threads and ours that it waits for.
             // SAFETY: a plain call on our own thread.
             unsafe {

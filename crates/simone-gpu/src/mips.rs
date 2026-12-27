@@ -173,6 +173,92 @@
 //! can have gone. Nothing a user holds is dropped. The title's pool count never holds a kept texture: the release
 //! counts as before.
 //!
+//! **The limit, by heap** (the rule in use; `SIMONE_KEPT_BY_HEAP=0` has the
+//! one above). That rule asked for free space past the reserve with the use
+//! past the target, and the heaps did not go back for it: the kept textures
+//! lay among shown ones, so every one of them was dropped and the use
+//! stayed (a session of 2 h 48 min on a card of 8 GB ended 516 MB over the
+//! target with 861 MB free in the heaps and nothing kept; a test that took
+//! 1700 MB of the card away had 400 MB of kept textures go for 192 MB of
+//! heaps). A kept texture is in the way of the card's memory only in a
+//! heap that holds nothing else, so the two aims are apart
+//! ([`asked_of_kept`]):
+//! - With the use past the target, heaps go
+//!   back to the system: those that hold only kept textures
+//!   (`crate::texheap::heaps_of_kept`), the ones with the least kept bytes
+//!   first, as many as bring the use a heap's size under the target
+//!   ([`heaps_to_empty`]). Every kept texture of such a heap is dropped and
+//!   the allocator gives the heap back when their pieces have gone; a heap
+//!   chosen counts as on its way back for [`RETURN_FRAMES`], so the looks of
+//!   the next frames do not choose more for the same bytes.
+//! - The heaps' free space is held at `use + reserve - target` as above, but
+//!   at the reserve at most: free space past it is in no texture's way, so
+//!   nothing is dropped for it, and the kept textures in heaps that shown
+//!   textures hold stay.
+//!
+//! **Moved textures.** Where the heaps asked back are more than those of
+//! kept textures alone, shown textures are moved out of the heaps that hold
+//! the least of them (`crate::texheap::heaps_to_clear`), into the free space
+//! of the others, and the heaps then go back as above
+//! (`SIMONE_HEAP_MOVE=0`: none is moved). A move is a change of the handle
+//! that brings no level: a texture of the same shape is made (in a heap
+//! there is, or the move is off: `Hosted::texture_in_heaps`), every
+//! subresource is copied on the card from the texture shown, and the handle
+//! is exchanged to it ([`exchange`]), by the ops and in the order of any
+//! change's completion. So what holds for a completed change holds for a
+//! move: the copy follows its source's uploads, the slots keep the old
+//! texture until the copy runs before every list that reads them, and the
+//! old texture goes when no list, slot or queued copy holds it. Moved are
+//! textures of mip handles with no change open, shown by that one handle
+//! (the store's texture of a name with one user, or one the store has not),
+//! that have had a drain; not one the title's CPU reads. A thread of its
+//! own does it ([`mover`]): the look for what to
+//! move and the exchange are short passes under the handles' lock, the
+//! texture is made with no lock held, and at most [`MOVE_COUNT`] textures
+//! of [`MOVE_BYTES`] bytes are moved every [`MOVE_EVERY`]. The submitting
+//! thread only finds their ops in its queue, as a change's.
+//!
+//! A loaded handle's texture is moved too (`SIMONE_HEAP_MOVE=mip`: not),
+//! by the same exchange: its slots are the registry's as a mip handle's.
+//! Beside them two things name its texture itself, and each has its
+//! condition ([`loaded_movable`]):
+//! - A resource object at the handle holds the texture for its own life
+//!   (`crate::resource` `at_handle`), and the title's lists name it through
+//!   the object. The texture of a handle that has an object, or ever had
+//!   one (a list recorded before the object went may be sent after), is not
+//!   moved; nor one whose field the front end has not said yet (the title
+//!   is creating its resource, and an object may follow). An object asked
+//!   for after a move is given the new texture, as one asked for after the
+//!   hand-out is given the texture whose upload is queued: the ops are in
+//!   the queue before it, and a drain takes them ahead of every list.
+//! - A reader's image of a level ([`level_image`]) is copied out of the
+//!   texture on the card at once, not behind the drain. Until the drain has
+//!   sent the move's copy it reads the texture the handle showed before,
+//!   which the record holds for it ([`sent`] lets it go); the new texture
+//!   has the same subresources, so the plan of the read is the same. No
+//!   second move is made meanwhile. A handle whose upload has not gone to
+//!   the queue is not moved (its levels are read from the upload memory).
+//!
+//! The new texture is a loaded handle's own kind (it rests as a copy source
+//! too), in the heaps' account as well. Not moved in any case: a placed
+//! view's texture, a texture shown by two handles, one with a change open,
+//! one the title's CPU reads, one no drain has sent, and a 1D or
+//! multisample texture ([`views_held`]: a slot with such a view is not held
+//! on the old texture, so a list sent before the move could read the new
+//! one ahead of its copy).
+//!
+//! A texture that finds no place in a heap that stays is passed over, a few
+//! in a step ([`MOVE_TRIES`]). A heap chosen counts as giving only when a
+//! texture was moved out of it: one whose textures find no place is left
+//! alone after a time, as one that holds what is not moved, and the mover
+//! takes another ([`MOVE_STUCK_AFTER`]).
+//!
+//! The heaps the mover leaves and makes: `crate::texheap`, "Heaps that go
+//! and come" (a heap is cleared only while its pool keeps a heap's size
+//! free, a heap of kept textures is emptied only while the other heaps have
+//! the free space it has, and a heap made past the target is held for a
+//! time).
+//!
 //! **Loaded handles.** A third kind beside the two above: a loaded
 //! texture's (one whose place constructor is `tex_init_loaded_q`, replaced
 //! whole in the front end), from its place to its release. Its bytes come
@@ -1594,6 +1680,12 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
+/// Frames after a heap was chosen to be emptied when its bytes are taken to
+/// be on their way back to the system (module comment, "The limit, by
+/// heap"): its textures go as above, the allocator then destroys the heap,
+/// and the system's count of the card's memory in use follows that.
+const RETURN_FRAMES: u64 = 30;
+
 /// A texture of the store.
 struct Stored {
     hosted: Arc<Hosted>,
@@ -1620,8 +1712,123 @@ struct Store {
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
+    /// The kept side by heap: the heap (`crate::texheap::Place::heap`) and
+    /// when it was kept ([`Store::kept`]'s key), of the kept textures that
+    /// lie in a heap of the heaps' account.
+    kept_at: BTreeSet<(u64, u64)>,
+    /// Heaps chosen to be emptied whose bytes the system may count still:
+    /// the frame at the choice, a heap's bytes ([`RETURN_FRAMES`]).
+    returning: VecDeque<(u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: u64,
+}
+
+/// Which shown textures are moved to empty a heap (module comment, "Moved
+/// textures").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Moves {
+    /// None (`SIMONE_HEAP_MOVE=0`).
+    Off,
+    /// Those of mip handles (`SIMONE_HEAP_MOVE=mip`).
+    Mip,
+    /// Those of mip handles and of loaded handles (not set, or any other
+    /// value).
+    All,
+}
+
+/// `SIMONE_HEAP_MOVE` as the run has it.
+fn moves_asked(value: Option<&str>) -> Moves {
+    match value.map(str::trim) {
+        Some("0") => Moves::Off,
+        Some("mip") => Moves::Mip,
+        _ => Moves::All,
+    }
+}
+
+/// [`moves_asked`] of this run, read once.
+fn moves() -> Moves {
+    static MOVES: std::sync::OnceLock<Moves> = std::sync::OnceLock::new();
+    *MOVES.get_or_init(|| {
+        let moves = moves_asked(std::env::var("SIMONE_HEAP_MOVE").ok().as_deref());
+        match moves {
+            Moves::Off => tracing::info!(
+                "mip textures: no shown texture is moved to empty a heap (SIMONE_HEAP_MOVE=0)"
+            ),
+            Moves::Mip => tracing::info!(
+                "mip textures: no loaded handle's texture is moved to empty a heap \
+                 (SIMONE_HEAP_MOVE=mip)"
+            ),
+            Moves::All => {}
+        }
+        moves
+    })
+}
+
+/// Whether shown textures are moved to empty heaps in this run: with the
+/// rule by heap, and not `SIMONE_HEAP_MOVE=0`. The heaps' rules against
+/// heaps that go and come hold with it (`crate::texheap`).
+pub(crate) fn heap_moves() -> bool {
+    kept_by_heap() && moves() != Moves::Off
+}
+
+/// What the mover moves in this run, for its minute line.
+pub(crate) fn moves_said() -> &'static str {
+    match (heap_moves(), moves()) {
+        (false, _) => "off",
+        (true, Moves::Mip) => "on for mip handles only",
+        (true, _) => "on",
+    }
+}
+
+/// The bytes of heaps the budget asks back of the mover now, for its minute
+/// line.
+pub(crate) fn heaps_wanted() -> u64 {
+    MOVE_WANTED.load(Relaxed)
+}
+
+/// `SIMONE_KEPT_BY_HEAP=0`: the kept textures are dropped by the rule before
+/// the one by heap (module comment, "The limit"). Read once.
+fn kept_by_heap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("SIMONE_KEPT_BY_HEAP").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!("kept mip levels: dropped least recently kept first, whatever their heaps (SIMONE_KEPT_BY_HEAP=0)");
+        }
+        on
+    })
+}
+
+/// What a look at the card's memory asks of the kept textures (module
+/// comment, "The limit, by heap"), with `used` bytes of the card in use
+/// against `target`, the budget's `reserve` and heaps of `block` bytes: the
+/// bytes of heaps to give back to the system, and the free space the heaps
+/// are to have. Not `by_heap` (`SIMONE_KEPT_BY_HEAP=0`): no heap is asked
+/// back, and the free space is not bounded by the reserve.
+fn asked_of_kept(used: u64, target: u64, reserve: u64, block: u64, by_heap: bool) -> (u64, u64) {
+    let free = (used + reserve).saturating_sub(target);
+    if !by_heap {
+        return (0, free);
+    }
+    // Past the target, down to a heap's size under it: a heap may be made
+    // again only from there (`crate::cardmem::may_grow`), so heaps are not
+    // given back and made in turn at the target.
+    let back = if used > target {
+        used + block - target
+    } else {
+        0
+    };
+    (back, free.min(reserve))
+}
+
+/// The heaps to empty for `back` bytes to go back to the system, with
+/// `returning` bytes on their way already: the first of `heaps` (those a
+/// drop of kept textures empties, the cheapest first: (heap, kept bytes)),
+/// each for `block` bytes, as few as cover what is asked.
+fn heaps_to_empty(heaps: &[(u64, u64)], block: u64, back: u64, returning: u64) -> &[(u64, u64)] {
+    let short = back.saturating_sub(returning);
+    let count = (short.div_ceil(block.max(1)) as usize).min(heaps.len());
+    &heaps[..count]
 }
 
 impl Store {
@@ -1648,17 +1855,30 @@ impl Store {
             MINUTE.add(M_NOT_FOUND, 1);
             return None;
         }
-        if s.users == 0 {
-            self.kept.remove(&s.since);
-            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+        let was_kept = (s.users == 0).then(|| (s.since, s.bytes, s.hosted.place()));
+        s.users += 1;
+        let found = (s.hosted.clone(), s.hashes.clone());
+        if let Some((since, bytes, place)) = was_kept {
+            self.unkeep(since, bytes, place);
             add(FROM_KEPT, 1);
             MINUTE.add(M_FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
             MINUTE.add(M_FROM_SHOWN, 1);
         }
-        s.users += 1;
-        Some((s.hosted.clone(), s.hashes.clone()))
+        Some(found)
+    }
+
+    /// The texture kept at `since`, of `bytes` at `place`, leaves the kept
+    /// side (shown again, replaced or dropped): the kept side's counts and
+    /// the heaps' account.
+    fn unkeep(&mut self, since: u64, bytes: u64, place: Option<crate::texheap::Place>) {
+        self.kept.remove(&since);
+        self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+        if let Some(place) = place {
+            self.kept_at.remove(&(place.heap, since));
+            crate::texheap::unkept(place, bytes);
+        }
     }
 
     /// `hosted`, a complete texture of `name` that a handle shows from now
@@ -1672,8 +1892,8 @@ impl Store {
                 add(NOT_INDEXED, 1);
                 return false;
             }
-            self.kept.remove(&s.since);
-            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            let (since, bytes, place) = (s.since, s.bytes, s.hosted.place());
+            self.unkeep(since, bytes, place);
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
@@ -1697,18 +1917,29 @@ impl Store {
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
+        if let Some(place) = s.hosted.place() {
+            self.kept_at.insert((place.heap, self.tick));
+            crate::texheap::kept(place, bytes);
+        }
         add(KEPT_ENTERED, 1);
         self.trim();
     }
 
-    /// Drops kept textures, least recently kept first, until the host
-    /// textures' heaps have the free space the card's budget asks for
-    /// (module comment, "The limit"; the bytes dropped whose textures may
-    /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. Looked at once a frame, at the first call of it: a frame
-    /// keeps tens of textures and sends tens of submissions.
+    /// Drops kept textures for the card's budget (module comment, "The
+    /// limit, by heap"): those of heaps that hold nothing else, for the
+    /// heaps to go back to the system, while the use is at the target; then
+    /// the least recently kept first, until the host textures' heaps have
+    /// the free space the budget asks for (the bytes dropped whose textures
+    /// may not have gone yet count as free). With no budget reported,
+    /// nothing is kept. Looked at once a frame, at the first call of it: a
+    /// frame keeps tens of textures and sends tens of submissions. A look
+    /// that asks for a heap back passes once over the heaps' account (tens
+    /// of heaps); a look that asks for none costs what it did.
     fn trim(&mut self) {
-        if self.kept.is_empty() {
+        // (With nothing kept the look is still made where shown textures
+        // may be moved: the heaps asked back are the mover's then.)
+        let moves = heap_moves();
+        if self.kept.is_empty() && !moves {
             return;
         }
         let frame = crate::frame::current();
@@ -1717,8 +1948,12 @@ impl Store {
         }
         self.looked = frame;
         let Some(f) = crate::cardmem::figures() else {
-            premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
-            while self.drop_oldest(frame).is_some() {}
+            if !self.kept.is_empty() {
+                premise(KEPT_NO_BUDGET, || {
+                    "the system reports no budget for the card's memory: nothing is kept".into()
+                });
+                while self.drop_oldest(frame).is_some() {}
+            }
             return;
         };
         let finished = crate::host::finished();
@@ -1734,8 +1969,36 @@ impl Store {
             }
         }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = (f.used + f.reserve()).saturating_sub(f.target());
-        if asked == 0 {
+        let block = crate::texheap::block();
+        let (back, asked) = asked_of_kept(f.used, f.target(), f.reserve(), block, kept_by_heap());
+        self.returning.retain(|&(at, _)| frame < at + RETURN_FRAMES);
+        let mut returning: u64 = self.returning.iter().map(|r| r.1).sum();
+        if back > returning && !self.kept.is_empty() {
+            // With the mover, a heap that is its pool's room or is held stays
+            // (`crate::texheap`, "Heaps that go and come").
+            let heaps = if moves {
+                crate::texheap::heaps_to_drop(
+                    &crate::texheap::heaps(),
+                    block,
+                    &crate::texheap::held(),
+                )
+            } else {
+                crate::texheap::heaps_of_kept()
+            };
+            for &(heap, _) in heaps_to_empty(&heaps, block, back, returning) {
+                let dropped = self.drop_heap(heap, frame);
+                if dropped > 0 {
+                    self.returning.push_back((frame, block));
+                    returning += block;
+                    MINUTE.add(M_HEAPS_EMPTIED, 1);
+                    MINUTE.add(M_HEAP_DROPPED_BYTES, dropped);
+                }
+            }
+        }
+        if moves {
+            move_wanted(back.saturating_sub(returning));
+        }
+        if asked == 0 || self.kept.is_empty() {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
@@ -1746,13 +2009,38 @@ impl Store {
         }
     }
 
+    /// Every kept texture of `heap` leaves the store (counted): their
+    /// bytes. They are not free space on its way ([`Store::going`]): the
+    /// heap goes with them.
+    fn drop_heap(&mut self, heap: u64, frame: u64) -> u64 {
+        let kept: Vec<u64> = self
+            .kept_at
+            .range((heap, 0)..=(heap, u64::MAX))
+            .map(|&(_, since)| since)
+            .collect();
+        kept.into_iter()
+            .filter_map(|since| self.drop_kept(since, frame, false))
+            .sum()
+    }
+
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+        let since = *self.kept.first_key_value()?.0;
+        self.drop_kept(since, frame, true)
+    }
+
+    /// The texture kept at `since` leaves the store (counted): its bytes,
+    /// none if none was kept then. With `frees`, they are free space of the
+    /// heaps on its way ([`Store::going`]).
+    fn drop_kept(&mut self, since: u64, frame: u64, frees: bool) -> Option<u64> {
+        let name = self.kept.remove(&since)?;
         let s = self.by_name.remove(&name)?;
-        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.unkeep(since, s.bytes, s.hosted.place());
+        if frees {
+            self.going
+                .push_back((crate::host::started(), frame, s.bytes));
+        }
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         MINUTE.add(M_DROPPED, 1);
@@ -1761,6 +2049,460 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Moved textures (module comment).
+
+/// The most textures and bytes moved in one step of the mover, and the time
+/// between two steps. A step with the most of both is 16 placements on the
+/// mover's thread and 16 card copies of 8 MiB in all in the next drain.
+const MOVE_COUNT: usize = 16;
+const MOVE_BYTES: u64 = 8 << 20;
+const MOVE_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
+/// The most heaps cleared at a time.
+const MOVE_HEAPS: usize = 4;
+/// Handles looked at in one step, under the handles' lock.
+const MOVE_LOOKS: usize = 2048;
+/// The most textures of one step that find no place in a heap that stays
+/// (no hole there for one, or the allocator put it in a heap to clear):
+/// each is a placement made and taken back on the mover's thread, so a step
+/// ends at this many, and the heap such textures lie in is left alone in
+/// time ([`MOVE_STUCK_AFTER`]).
+const MOVE_TRIES: usize = 4;
+/// How long the mover rests when a step found no heap to clear.
+const MOVE_REST: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a heap the mover cleared counts as on its way back to the
+/// system: its textures go when the slots that showed them and the copies
+/// out of them have let go, the allocator then destroys the heap, and the
+/// system's count of the card's memory in use follows.
+const MOVE_RETURN: std::time::Duration = std::time::Duration::from_secs(3);
+/// A heap chosen out of which no texture was moved for this long past a
+/// pass over every handle holds what is not moved (shown by two handles,
+/// read by the title's CPU, never drained) or what finds no place in the
+/// heaps that stay: it is left alone for [`MOVE_STUCK_FOR`]. (By the last
+/// texture moved, not the last found: one found at every pass that never
+/// finds a place would keep its heap chosen for good, and [`MOVE_HEAPS`]
+/// such heaps would stop the mover.)
+const MOVE_STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+const MOVE_STUCK_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The bytes of heaps the budget asks back and no drop of kept textures
+/// gives ([`Store::trim`]): what the mover works for. 0: nothing.
+static MOVE_WANTED: AtomicU64 = AtomicU64::new(0);
+
+/// The mover's thread, started at the first want; none if it could not be.
+static MOVER: std::sync::OnceLock<Option<std::thread::Thread>> = std::sync::OnceLock::new();
+
+/// The look at the card's memory wants `bytes` of heaps back from the mover
+/// (0: none): it is woken when the want begins.
+fn move_wanted(bytes: u64) {
+    if MOVE_WANTED.swap(bytes, Relaxed) != 0 || bytes == 0 {
+        return;
+    }
+    let mover = MOVER.get_or_init(|| {
+        match std::thread::Builder::new().name("simone-heap-mover".into()).spawn(mover) {
+            Ok(joined) => Some(joined.thread().clone()),
+            Err(e) => {
+                tracing::error!(error = %e, "mip textures: no thread to move shown textures out of sparse heaps: none is moved");
+                None
+            }
+        }
+    });
+    if let Some(mover) = mover {
+        mover.unpark();
+    }
+}
+
+/// The mover's thread: while heaps are wanted back, a step every
+/// [`MOVE_EVERY`]; a rest after a step that found no heap to clear.
+fn mover() {
+    // Nothing waits for a move: it may keep to the service processors (`SIMONE_CPU_SPLIT`).
+    crate::threadgroups::enter(crate::threadgroups::Group::Service);
+    // Above the title's workers: it holds the handles' lock for its short
+    // passes, and a holder that is not run stops every thread that asks for
+    // a handle. It runs for well under a millisecond a step.
+    // SAFETY: the calling thread's own priority.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    let mut work = MoverWork::default();
+    loop {
+        let wanted = MOVE_WANTED.load(Relaxed);
+        if wanted == 0 {
+            work.targets.clear();
+            std::thread::park_timeout(std::time::Duration::from_millis(500));
+            continue;
+        }
+        let began = std::time::Instant::now();
+        let went_on = move_step(wanted, &mut work);
+        let ns = began.elapsed().as_nanos() as u64;
+        moved(crate::texheap::V_STEPS, 1);
+        moved(crate::texheap::V_STEP_NS, ns);
+        crate::texheap::mover_step_most(ns);
+        std::thread::sleep(if went_on { MOVE_EVERY } else { MOVE_REST });
+    }
+}
+
+/// The mover counts `n` of sum `i` of its minute line (`crate::texheap`
+/// `V_*`: the line is the heaps').
+fn moved(i: usize, n: u64) {
+    crate::texheap::mover_add(i, n);
+}
+
+/// What the mover goes by from step to step.
+#[derive(Default)]
+struct MoverWork {
+    /// Where the next look at the handles starts, and how many handles'
+    /// slots there were at the last.
+    cursor: usize,
+    handles: usize,
+    /// The heaps it clears: the heap, and when a texture was last moved out
+    /// of it (or it was chosen).
+    targets: Vec<(u64, std::time::Instant)>,
+    /// When each heap it cleared was found clear ([`MOVE_RETURN`]).
+    cleared: VecDeque<std::time::Instant>,
+    /// Heaps left alone, and since when ([`MOVE_STUCK_FOR`]).
+    stuck: Vec<(u64, std::time::Instant)>,
+}
+
+/// What becomes of a heap the mover clears, by the account's `shown` bytes
+/// of it (none: the heap has gone), the time since a texture was last moved
+/// out of it, and the time a pass over every handle takes.
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    /// Nothing shown is left in it: it is on its way back.
+    Cleared,
+    /// It holds what is not moved.
+    Stuck,
+    /// There may be more to move.
+    Open,
+}
+
+fn target_now(shown: Option<u64>, idle: std::time::Duration, pass: std::time::Duration) -> Target {
+    match shown {
+        None | Some(0) => Target::Cleared,
+        Some(_) if idle > MOVE_STUCK_AFTER + pass * 2 => Target::Stuck,
+        Some(_) => Target::Open,
+    }
+}
+
+/// A shown texture to move: its handle, what the handle shows (the first
+/// title level, the shape, the texture), the heap it lies in, and whether
+/// the handle is a loaded one (its texture rests in other states).
+struct Moving {
+    handle: u64,
+    first: u32,
+    shape: Arc<Shape>,
+    old: Arc<Hosted>,
+    heap: u64,
+    loaded: bool,
+}
+
+/// One step of the mover for `wanted` bytes of heaps: the heaps to clear by
+/// the account (those it clears already first: the order is by what they
+/// show; a heap cleared counts for [`MOVE_RETURN`] against what is wanted,
+/// so no more are cleared than asked), the next handles that show a texture
+/// in one of them (from the cursor, a pass over a part of the handles under
+/// their lock), a texture made for each in another heap (no lock, the
+/// smallest first; one that finds no place there is passed over, up to
+/// [`MOVE_TRIES`] in a step), and their exchange (under the lock, each
+/// decided again; a heap's time starts again with each texture moved out of
+/// it). False: no heap can be cleared now: the mover rests.
+fn move_step(wanted: u64, work: &mut MoverWork) -> bool {
+    let now = std::time::Instant::now();
+    let block = crate::texheap::block();
+    let mut account = crate::texheap::heaps();
+    let pass = MOVE_EVERY * (work.handles / MOVE_LOOKS + 1) as u32;
+    work.cleared
+        .retain(|&at| now.duration_since(at) < MOVE_RETURN);
+    work.stuck
+        .retain(|&(_, at)| now.duration_since(at) < MOVE_STUCK_FOR);
+    for (heap, gave) in std::mem::take(&mut work.targets) {
+        let shown = account
+            .iter()
+            .find(|(h, _)| *h == heap)
+            .map(|(_, b)| b.shown());
+        match target_now(shown, now.duration_since(gave), pass) {
+            Target::Cleared => {
+                work.cleared.push_back(now);
+                moved(crate::texheap::V_CLEARED, 1);
+            }
+            Target::Stuck => {
+                work.stuck.push((heap, now));
+                moved(crate::texheap::V_STUCK, 1);
+            }
+            Target::Open => work.targets.push((heap, gave)),
+        }
+    }
+    account.retain(|(heap, _)| !work.stuck.iter().any(|(s, _)| s == heap));
+    let count = (wanted.div_ceil(block.max(1)) as usize)
+        .min(MOVE_HEAPS)
+        .saturating_sub(work.cleared.len());
+    // (Not a heap that is held: it was made for a texture that found no
+    // room, and the next such textures are placed in it.)
+    let targets = crate::texheap::heaps_to_clear(
+        &account,
+        block,
+        count,
+        &crate::texheap::held(),
+        moves() == Moves::All,
+    );
+    work.targets.retain(|(heap, _)| targets.contains(heap));
+    for &heap in &targets {
+        if !work.targets.iter().any(|(h, _)| *h == heap) {
+            work.targets.push((heap, now));
+        }
+    }
+    if targets.is_empty() {
+        // (With heaps on their way back there is nothing to do but wait.)
+        if count > 0 {
+            moved(crate::texheap::V_RESTS, 1);
+        }
+        return count == 0;
+    }
+    let (mut found, handles) =
+        with_mips(|m| (movable(m, &mut work.cursor, &targets), m.slots.len()));
+    work.handles = handles;
+    // The smallest first: where one finds no place, a larger one seldom does,
+    // so the tries of the step go to those most likely to move.
+    found.sort_by_key(|moving| moving.old.bytes().unwrap_or(0));
+    let mut tries = 0;
+    let mut ready = Vec::with_capacity(found.len());
+    for moving in found {
+        // (A loaded handle's texture rests as a copy source too: the same
+        // kind as the one it takes the place of, also for the account.)
+        let new = if moving.loaded {
+            Hosted::for_loaded(&moving.shape)
+        } else {
+            Hosted::for_handle(&moving.shape)
+        };
+        let Some(new) = new else {
+            continue;
+        };
+        // In another heap than those to clear, or the move gains nothing.
+        let placed = new.texture_in_heaps().is_some()
+            && new.place().is_some_and(|p| !targets.contains(&p.heap));
+        if placed {
+            ready.push((moving, new));
+            continue;
+        }
+        // No place for this one (what was made for it goes back here). The
+        // next, of another size or pool, may find one: the step goes on,
+        // for a few tries. The heap's time is not started again by a texture
+        // that is found and not moved, so a heap of such textures is left
+        // alone in time, and the mover takes another.
+        moved(crate::texheap::V_NO_PLACE, 1);
+        tries += 1;
+        if tries >= MOVE_TRIES {
+            break;
+        }
+    }
+    if !ready.is_empty() {
+        // (The textures let go here, a move given up among them, go after
+        // the handles' lock.)
+        let mut gone = Vec::new();
+        let chosen = &mut work.targets;
+        with_mips(|m| {
+            for (moving, new) in ready {
+                match relocate(m, &moving, &new) {
+                    Some(bytes) => {
+                        moved(crate::texheap::V_MOVED, 1);
+                        moved(crate::texheap::V_MOVED_BYTES, bytes);
+                        if moving.loaded {
+                            moved(crate::texheap::V_MOVED_LOADED, 1);
+                        }
+                        if let Some(target) = chosen.iter_mut().find(|(h, _)| *h == moving.heap) {
+                            target.1 = now;
+                        }
+                    }
+                    None => moved(crate::texheap::V_LOST, 1),
+                }
+                gone.push((moving, new));
+            }
+        });
+        drop(gone);
+    }
+    true
+}
+
+/// Whether `r` shows a texture that may be moved (module comment, "Moved
+/// textures"), and that texture.
+fn shown_movable<'a>(
+    store: &Store,
+    r: &'a Record,
+) -> Option<(u32, &'a Arc<Shape>, &'a Arc<Hosted>)> {
+    if r.range.cpu_read || !r.changes.is_empty() {
+        return None;
+    }
+    if r.loaded.as_ref().is_some_and(|l| !loaded_movable(l, moves())) {
+        return None;
+    }
+    let (first, shape, hosted) = r.shown.as_ref()?;
+    if !hosted.ready() || !views_held(hosted.desc()) {
+        return None;
+    }
+    // The store's texture of its name only with this handle its one user.
+    if let Some(name) = r.shown_name
+        && !store
+            .by_name
+            .get(&name)
+            .is_some_and(|s| s.users == 1 && Arc::ptr_eq(&s.hosted, hosted))
+    {
+        return None;
+    }
+    Some((*first, shape, hosted))
+}
+
+/// Whether every slot that shows a texture of `d` (the host's description:
+/// the title's dimension and samples) is held on the old texture when the
+/// texture is exchanged for one of the same levels, until the copy into the
+/// new one runs before every list that reads the slot
+/// (`crate::texevents::hold`). It holds a slot whose view is the same but
+/// for the texture's place, and takes the views of a 2D texture (2D, array,
+/// cube, cube array) and of a volume for that; a 1D or multisample view is
+/// made at once of the new texture, which a list sent before could read
+/// ahead of the copy. Such a texture, a mip handle's or a loaded handle's,
+/// is not moved.
+fn views_held(d: &D3D12_RESOURCE_DESC) -> bool {
+    (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count <= 1)
+        || d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+}
+
+/// Whether the texture of the loaded handle with `l` may be moved, with
+/// `moves` the run's word (module comment, "Moved textures": what else
+/// names a loaded handle's texture, and why each condition).
+fn loaded_movable(l: &Loading, moves: Moves) -> bool {
+    moves == Moves::All
+        && l.told
+        && l.sent
+        && l.unsent.is_none()
+        && l.objects == 0
+        && !l.had_object
+        && l.moved_from.is_none()
+}
+
+/// The next handles from `cursor` (which moves on, and around) that show a
+/// movable texture in one of the heaps `targets`: at most [`MOVE_COUNT`] of
+/// [`MOVE_BYTES`] bytes, from at most [`MOVE_LOOKS`] handles.
+fn movable(m: &mut Mips, cursor: &mut usize, targets: &[u64]) -> Vec<Moving> {
+    let mut found = Vec::new();
+    let mut bytes = 0u64;
+    let len = m.slots.len();
+    for _ in 0..MOVE_LOOKS.min(len) {
+        let index = *cursor % len;
+        *cursor = index + 1;
+        let slot = &m.slots[index];
+        let Some(r) = &slot.record else { continue };
+        // (The heap first: few handles show a texture in one to clear.)
+        let Some(heap) = r
+            .shown
+            .as_ref()
+            .and_then(|(_, _, h)| h.place())
+            .map(|p| p.heap)
+        else {
+            continue;
+        };
+        if !targets.contains(&heap) {
+            continue;
+        }
+        let Some((first, shape, hosted)) = shown_movable(&m.store, r) else {
+            continue;
+        };
+        bytes += hosted.bytes().unwrap_or(0);
+        let handle = handle_of(index as u32, slot.generation);
+        found.push(Moving {
+            handle,
+            first,
+            shape: shape.clone(),
+            old: hosted.clone(),
+            heap,
+            loaded: r.loaded.is_some(),
+        });
+        if found.len() >= MOVE_COUNT || bytes >= MOVE_BYTES {
+            break;
+        }
+    }
+    found
+}
+
+/// Whether two textures have the same subresources of the same sizes and
+/// format: a copy of each from one to the other is whole.
+fn same_levels(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    (
+        a.Dimension,
+        a.Width,
+        a.Height,
+        a.DepthOrArraySize,
+        a.MipLevels,
+    ) == (
+        b.Dimension,
+        b.Width,
+        b.Height,
+        b.DepthOrArraySize,
+        b.MipLevels,
+    ) && (a.Format, a.SampleDesc.Count) == (b.Format, b.SampleDesc.Count)
+}
+
+/// The handle of `moving` shows `new` from now on, a texture of the same
+/// shape in another heap, after a copy of every subresource from the texture
+/// it showed (module comment, "Moved textures"): if it still shows that
+/// texture and may still be moved. The bytes moved; none: not moved (`new`
+/// is dropped by the caller).
+fn relocate(m: &mut Mips, moving: &Moving, new: &Arc<Hosted>) -> Option<u64> {
+    let Mips { slots, store, .. } = m;
+    let r = record_in(slots, moving.handle).ok()?;
+    let (first, shape, old) = shown_movable(store, r)?;
+    if first != moving.first || !Arc::ptr_eq(old, &moving.old) || !Arc::ptr_eq(shape, &moving.shape)
+    {
+        return None;
+    }
+    let (shape, old) = (shape.clone(), old.clone());
+    let d = new.desc();
+    // (Both are of the handle's shape; a copy between unlike textures is not sent.)
+    // And of one kind: a loaded handle's texture rests as a copy source too.
+    if !same_levels(old.desc(), d)
+        || old.rest() != new.rest()
+        || r.loaded.is_some() != moving.loaded
+    {
+        return None;
+    }
+    let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(d.DepthOrArraySize).max(1)
+    };
+    let subresources: Vec<(u32, u32)> = (0..u32::from(d.MipLevels).max(1) * slices)
+        .map(|s| (s, s))
+        .collect();
+    add(CARD_COPIES, subresources.len() as u64);
+    exchange(
+        moving.handle,
+        r,
+        first,
+        shape.clone(),
+        new.clone(),
+        vec![Op::Copy {
+            from: old.clone(),
+            into: new.clone(),
+            subresources,
+        }],
+    );
+    // The store's texture of the name is the new one: a later change that
+    // finds the name shows it, and the handle's release lets go of it.
+    if let Some(s) = r.shown_name.and_then(|name| store.by_name.get_mut(&name)) {
+        s.hosted = new.clone();
+    }
+    // A loaded handle's levels are read from the texture it showed until
+    // the drain has sent the copy into the new one ([`level_image`], [`sent`]).
+    if let Some(l) = r.loaded.as_mut() {
+        l.moved_from = Some(old.clone());
+    }
+    r.shown = Some((first, shape, new.clone()));
+    old.bytes()
 }
 
 /// `SIMONE_KEPT_MIPS_MB=<n>`: the most the store keeps, in MiB; not set (or
@@ -1795,6 +2537,205 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("0")), Some(0));
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+}
+
+#[cfg(test)]
+mod by_heap_tests {
+    use super::{asked_of_kept, heaps_to_empty};
+
+    const MIB: u64 = 1 << 20;
+    const BLOCK: u64 = 64 * MIB;
+    const TARGET: u64 = 6738 * MIB;
+    const RESERVE: u64 = 449 * MIB;
+
+    #[test]
+    fn far_under_the_target_nothing_is_asked_by_either_rule() {
+        let used = TARGET - RESERVE - MIB;
+        assert_eq!(asked_of_kept(used, TARGET, RESERVE, BLOCK, true), (0, 0));
+        assert_eq!(asked_of_kept(used, TARGET, RESERVE, BLOCK, false), (0, 0));
+    }
+
+    #[test]
+    fn near_the_target_free_space_is_asked_as_before_and_no_heap() {
+        let used = TARGET - 200 * MIB;
+        assert_eq!(
+            asked_of_kept(used, TARGET, RESERVE, BLOCK, true),
+            (0, 249 * MIB)
+        );
+        assert_eq!(
+            asked_of_kept(used, TARGET, RESERVE, BLOCK, false),
+            (0, 249 * MIB)
+        );
+    }
+
+    #[test]
+    fn the_switch_says_no_moves_mip_handles_only_or_all() {
+        use super::{Moves, moves_asked};
+        assert_eq!(moves_asked(None), Moves::All);
+        assert_eq!(moves_asked(Some("")), Moves::All);
+        assert_eq!(moves_asked(Some("1")), Moves::All);
+        assert_eq!(moves_asked(Some("0")), Moves::Off);
+        assert_eq!(moves_asked(Some(" 0 ")), Moves::Off);
+        assert_eq!(moves_asked(Some("mip")), Moves::Mip);
+        // Not a value of the switch: the default, not off.
+        assert_eq!(moves_asked(Some("off")), Moves::All);
+    }
+
+    #[test]
+    fn a_loaded_handles_texture_is_moved_only_when_nothing_else_names_or_reads_it() {
+        use super::{Loading, Moves, loaded_movable};
+        // Told of its field, its upload sent, no object now or ever, no move under way.
+        let at_rest = || Loading {
+            field: true,
+            told: true,
+            objects: 0,
+            had_object: false,
+            unsent: None,
+            sent: true,
+            moved_from: None,
+        };
+        assert!(loaded_movable(&at_rest(), Moves::All));
+        // The run moves mip handles' textures only, or none.
+        assert!(!loaded_movable(&at_rest(), Moves::Mip));
+        assert!(!loaded_movable(&at_rest(), Moves::Off));
+        // The title is still creating its resource: an object may be asked for.
+        let l = Loading {
+            told: false,
+            ..at_rest()
+        };
+        assert!(!loaded_movable(&l, Moves::All));
+        // Its upload has not gone to the queue: its levels are read from the upload memory,
+        // and its texture is not in its resting state.
+        let l = Loading {
+            sent: false,
+            ..at_rest()
+        };
+        assert!(!loaded_movable(&l, Moves::All));
+        // A resource object holds its texture.
+        let l = Loading {
+            objects: 1,
+            had_object: true,
+            ..at_rest()
+        };
+        assert!(!loaded_movable(&l, Moves::All));
+        // The object is gone, but lists of the title's may still name the texture.
+        let l = Loading {
+            had_object: true,
+            ..at_rest()
+        };
+        assert!(!loaded_movable(&l, Moves::All));
+        // Whether the field names the handle makes no difference.
+        let l = Loading {
+            field: false,
+            ..at_rest()
+        };
+        assert!(loaded_movable(&l, Moves::All));
+    }
+
+    #[test]
+    fn a_texture_is_moved_only_if_every_view_of_it_is_held_at_the_exchange() {
+        use super::views_held;
+        use windows::Win32::Graphics::Direct3D12::*;
+        let of = |dimension: D3D12_RESOURCE_DIMENSION, samples: u32| {
+            let mut d = D3D12_RESOURCE_DESC {
+                Dimension: dimension,
+                ..Default::default()
+            };
+            d.SampleDesc.Count = samples;
+            d
+        };
+        // A 2D texture (its views: 2D, array, cube, cube array) and a volume.
+        assert!(views_held(&of(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1)));
+        assert!(views_held(&of(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1)));
+        // A 1D view and a multisample view are made at once of the new texture: not moved.
+        assert!(!views_held(&of(D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1)));
+        assert!(!views_held(&of(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 4)));
+        // No texture.
+        assert!(!views_held(&of(D3D12_RESOURCE_DIMENSION_BUFFER, 1)));
+        assert!(!views_held(&of(D3D12_RESOURCE_DIMENSION_UNKNOWN, 1)));
+    }
+
+    #[test]
+    fn a_heap_the_mover_clears_is_cleared_open_or_left_alone() {
+        use super::{MOVE_STUCK_AFTER, Target, target_now};
+        use std::time::Duration;
+        let pass = Duration::from_millis(500);
+        // Gone from the account, or nothing shown left in it.
+        assert_eq!(target_now(None, Duration::ZERO, pass), Target::Cleared);
+        assert_eq!(
+            target_now(Some(0), Duration::from_secs(90), pass),
+            Target::Cleared
+        );
+        // Shown bytes left: open while a texture was moved out of it not long ago.
+        assert_eq!(target_now(Some(MIB), Duration::ZERO, pass), Target::Open);
+        assert_eq!(
+            target_now(Some(MIB), MOVE_STUCK_AFTER + pass * 2, pass),
+            Target::Open
+        );
+        assert_eq!(
+            target_now(
+                Some(MIB),
+                MOVE_STUCK_AFTER + pass * 2 + Duration::from_millis(1),
+                pass
+            ),
+            Target::Stuck
+        );
+        // A longer pass over the handles gives it longer.
+        assert_eq!(
+            target_now(Some(MIB), Duration::from_secs(4), Duration::from_secs(2)),
+            Target::Open
+        );
+    }
+
+    #[test]
+    fn past_the_target_heaps_are_asked_back_down_to_a_heap_under_it() {
+        // At the target and under it: none.
+        assert_eq!(
+            asked_of_kept(TARGET - BLOCK, TARGET, RESERVE, BLOCK, true).0,
+            0
+        );
+        assert_eq!(
+            asked_of_kept(TARGET, TARGET, RESERVE, BLOCK, true),
+            (0, RESERVE)
+        );
+        assert_eq!(
+            asked_of_kept(TARGET + MIB, TARGET, RESERVE, BLOCK, true),
+            (BLOCK + MIB, RESERVE)
+        );
+    }
+
+    #[test]
+    fn past_the_target_the_free_space_asked_stays_at_the_reserve() {
+        // The session's end: 516 MB over.
+        let used = TARGET + 516 * MIB;
+        assert_eq!(
+            asked_of_kept(used, TARGET, RESERVE, BLOCK, true),
+            (580 * MIB, RESERVE)
+        );
+        // The rule before asked for free space the heaps never gave back.
+        assert_eq!(
+            asked_of_kept(used, TARGET, RESERVE, BLOCK, false),
+            (0, 965 * MIB)
+        );
+    }
+
+    #[test]
+    fn as_few_heaps_are_emptied_as_cover_what_is_not_on_its_way_back() {
+        let heaps = [(1, 3 * MIB), (2, 5 * MIB), (3, 20 * MIB), (4, 60 * MIB)];
+        assert!(heaps_to_empty(&heaps, BLOCK, 0, 0).is_empty());
+        assert_eq!(heaps_to_empty(&heaps, BLOCK, MIB, 0), &heaps[..1]);
+        assert_eq!(heaps_to_empty(&heaps, BLOCK, BLOCK, 0), &heaps[..1]);
+        assert_eq!(heaps_to_empty(&heaps, BLOCK, BLOCK + 1, 0), &heaps[..2]);
+        // 580 MB asked back: ten heaps, and there are four.
+        assert_eq!(heaps_to_empty(&heaps, BLOCK, 580 * MIB, 0), &heaps[..]);
+        // What is on its way back is not asked for again.
+        assert!(heaps_to_empty(&heaps, BLOCK, 2 * BLOCK, 2 * BLOCK).is_empty());
+        assert_eq!(
+            heaps_to_empty(&heaps, BLOCK, 3 * BLOCK, 2 * BLOCK),
+            &heaps[..1]
+        );
+        assert!(heaps_to_empty(&[], BLOCK, 580 * MIB, 0).is_empty());
     }
 }
 
@@ -1973,13 +2914,22 @@ struct Loading {
     field: bool,
     told: bool,
     /// The layer's resource objects at the handle that live
-    /// (`crate::resource` `at_handle`).
+    /// (`crate::resource` `at_handle`), and whether it ever had one: an
+    /// object holds the handle's texture itself for its own life, and the
+    /// title's lists name it through the object, so the texture of a handle
+    /// that had one is never moved ([`loaded_movable`]).
     objects: u32,
+    had_object: bool,
     /// Its upload while the drain has not sent it ([`sent`]): where
     /// [`level_image`] reads its levels; and whether the drain has sent its
     /// upload and exchange (its texture is in its resting state from then).
     unsent: Option<Unsent>,
     sent: bool,
+    /// The texture it showed before a move to empty a heap ([`relocate`])
+    /// whose copy the drain has not sent: what [`level_image`] reads until
+    /// then (the texture it shows is filled by that copy), and no second
+    /// move is made meanwhile.
+    moved_from: Option<Arc<Hosted>>,
 }
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
@@ -2039,7 +2989,15 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, unsent: None, sent: false })),
+        loaded: Some(Box::new(Loading {
+            field: false,
+            told: false,
+            objects: 0,
+            had_object: false,
+            unsent: None,
+            sent: false,
+            moved_from: None,
+        })),
     };
     let mut ops = Vec::new();
     match (&shape, &hosted) {
@@ -2207,6 +3165,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
         };
         if let Some(l) = r.loaded.as_mut() {
             l.objects += 1;
+            l.had_object = true;
         }
         Ok(hosted)
     });
@@ -2328,14 +3287,19 @@ thread_local! {
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
 pub(crate) fn sent(handle: u64) {
-    with_mips(|m| {
+    let moved_from = with_mips(|m| {
         if let Ok(r) = record(m, handle)
             && let Some(l) = r.loaded.as_mut()
         {
             l.unsent = None;
             l.sent = true;
+            // A move's copy is on the queue too: the texture shown is read
+            // from here on, and the one before it goes after the lock.
+            return l.moved_from.take();
         }
+        None
     });
+    drop(moved_from);
 }
 
 /// A reader's plain image of title level `level` of loaded handle
@@ -2399,7 +3363,9 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                 add(IMAGES_UPLOAD, 1);
                 Some(Got::Image(plan.image(bytes)))
             }
-            None if l.sent => Some(Got::Card(hosted, plan)),
+            // (After a move whose copy the drain has not sent, the texture
+            // it showed before: the one it shows is not filled yet.)
+            None if l.sent => Some(Got::Card(l.moved_from.clone().unwrap_or(hosted), plan)),
             None => {
                 premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory"));
                 None
@@ -2763,7 +3729,8 @@ pub(crate) fn remade(n: u64) {
 // the most one took; kept textures dropped for the card's budget; and the
 // time on the submitting thread in `Host::mips_send` and
 // `Host::texture_drain` (nanoseconds: the total, the longest call, the
-// calls; the drains' uploads).
+// calls; the drains' uploads); heaps emptied of their kept textures for the
+// budget, and those textures' bytes (they are among the dropped).
 const M_READS: usize = 0;
 const M_READ_BYTES: usize = 1;
 const M_READS_SAVED: usize = 2;
@@ -2783,7 +3750,10 @@ const M_DRAIN_NS: usize = 15;
 const M_DRAIN_MOST_NS: usize = 16;
 const M_DRAINS: usize = 17;
 const M_DRAIN_UPLOADS: usize = 18;
-const M_COUNTS: usize = 19;
+const M_HEAPS_EMPTIED: usize = 19;
+const M_HEAP_DROPPED_BYTES: usize = 20;
+// (The mover's sums are with its own line, `crate::texheap` `V_*`.)
+const M_COUNTS: usize = 21;
 
 static MINUTE: crate::minute::Sums<M_COUNTS> = crate::minute::Sums::new();
 static MINUTE_GATE: crate::minute::Gate = crate::minute::Gate::new();
@@ -2818,8 +3788,8 @@ fn minute_text(s: &[u64; M_COUNTS], kept: u64) -> String {
         "mip textures, last minute: reads {} ({} MB), reads not made {} ({} MB); changes answered \
          from a kept texture {}, from a shown texture {}, not found {}; uploaded {} MB, {} queued \
          ops (most in one submission {}); kept now {} MB, dropped for the card's budget {} ({} \
-         MB); mips_send {} calls, total {:.1} ms, longest {:.2} ms; texture_drain {} calls with {} \
-         uploads, total {:.1} ms, longest {:.2} ms",
+         MB), of them {} MB to empty {} heaps; mips_send {} calls, total {:.1} ms, longest {:.2} \
+         ms; texture_drain {} calls with {} uploads, total {:.1} ms, longest {:.2} ms",
         s[M_READS],
         mb(s[M_READ_BYTES]),
         s[M_READS_SAVED],
@@ -2833,6 +3803,8 @@ fn minute_text(s: &[u64; M_COUNTS], kept: u64) -> String {
         mb(kept),
         s[M_DROPPED],
         mb(s[M_DROPPED_BYTES]),
+        mb(s[M_HEAP_DROPPED_BYTES]),
+        s[M_HEAPS_EMPTIED],
         s[M_SENDS],
         ms(s[M_SEND_NS]),
         ms(s[M_SEND_MOST_NS]),
@@ -2880,13 +3852,16 @@ mod minute_tests {
         s[M_DRAIN_MOST_NS] = 1_500_000;
         s[M_DRAINS] = 80;
         s[M_DRAIN_UPLOADS] = 95;
+        s[M_HEAPS_EMPTIED] = 2;
+        s[M_HEAP_DROPPED_BYTES] = 40 * MIB;
         assert_eq!(
             minute_text(&s, 1500 * MIB),
             "mip textures, last minute: reads 640 (96 MB), reads not made 200 (30 MB); changes \
              answered from a kept texture 150, from a shown texture 50, not found 400; uploaded \
              120 MB, 900 queued ops (most in one submission 37); kept now 1500 MB, dropped for the \
-             card's budget 12 (48 MB); mips_send 24000 calls, total 250.4 ms, longest 7.25 ms; \
-             texture_drain 80 calls with 95 uploads, total 31.0 ms, longest 1.50 ms"
+             card's budget 12 (48 MB), of them 40 MB to empty 2 heaps; mips_send 24000 calls, total \
+             250.4 ms, longest 7.25 ms; texture_drain 80 calls with 95 uploads, total 31.0 ms, \
+             longest 1.50 ms"
         );
     }
 }

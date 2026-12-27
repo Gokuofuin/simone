@@ -177,26 +177,59 @@ fn sub(pool: usize, place: usize, bytes: u64) {
 }
 
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
-/// into `pool` until the host destroys it.
+/// into `pool` until the host destroys it, and gets the residency priority
+/// of its pool (`crate::residency`).
 pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource) {
+    if let Some(flags) = resource_counted(pool, heap, resource) {
+        crate::residency::committed(pool, place_of(heap), resource, flags);
+    }
+}
+
+/// As [`committed`], for `resource` placed alone in `owner`, a heap made
+/// for it that the account does not count (`Host::card_mapped_buffer_as`
+/// over NVAPI CPU-visible memory): counted the same. The residency priority
+/// goes to the heap: the host takes none for a placed resource.
+pub(crate) fn placed_alone(
+    pool: Pool,
+    heap: &D3D12_HEAP_PROPERTIES,
+    resource: &ID3D12Resource,
+    owner: &ID3D12Heap,
+) {
+    if resource_counted(pool, heap, resource).is_some() {
+        crate::residency::heap(pool, place_of(heap), owner);
+    }
+}
+
+/// Counts `resource`, whose memory is as a heap of `heap`'s properties, into
+/// `pool` until the host destroys it: its flags, or `None` where it could
+/// not be counted (no host to ask a texture's size).
+fn resource_counted(
+    pool: Pool,
+    heap: &D3D12_HEAP_PROPERTIES,
+    resource: &ID3D12Resource,
+) -> Option<D3D12_RESOURCE_FLAGS> {
     // SAFETY: a plain query of a live resource.
     let desc = unsafe { resource.GetDesc() };
     let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         desc.Width.next_multiple_of(64 << 10)
     } else {
-        let Some(host) = crate::host::host() else { return };
+        let host = crate::host::host()?;
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
     tag(resource, pool, place_of(heap), bytes);
+    Some(desc.Flags)
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
-/// the host destroys it.
+/// the host destroys it, and gets the residency priority of its pool
+/// (`crate::residency`), which is that of everything placed in it.
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    let place = place_of(&desc.Properties);
+    tag(heap, pool, place, desc.SizeInBytes);
+    crate::residency::heap(pool, place, heap);
 }
 
 /// As [`heap`], for a heap in the card's memory that the CPU maps (NVAPI
@@ -206,6 +239,7 @@ pub(crate) fn heap_in_card(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
     tag(heap, pool, Place::Card, desc.SizeInBytes);
+    crate::residency::heap(pool, Place::Card, heap);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -387,11 +421,18 @@ static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
 /// Once a second (the frame line's): the card's memory's own count and
-/// minute line, in every build (`crate::cardmem::second`); then, with DEBUG
-/// lines on, writes the account's line every [`EVERY`], and at once when
-/// the card's use first passes its budget.
+/// minute line, in every build (`crate::cardmem::second`), the count of
+/// what no pool names with the trim at a pause (`crate::drivermem::second`),
+/// the release of pipelines' host objects (`crate::pipeline::release::second`),
+/// and the placed buffers' heaps' look and minute line
+/// (`crate::heaps::second`); then, with DEBUG lines on, writes the account's
+/// line every [`EVERY`], and at once when the card's use first passes its
+/// budget.
 pub(crate) fn second() {
     crate::cardmem::second();
+    crate::drivermem::second();
+    crate::pipeline::release::second();
+    crate::heaps::second();
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;

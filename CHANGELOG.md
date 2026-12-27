@@ -9,6 +9,439 @@ Shader recompile: yes. Every translated shader is built again after this change 
 minutes at the next start). The shader fixes below cause it. The CVV option under Added needs no shader recompile.
 
 ### Added
+- A test switch for the job threads of the title (`SIMONE_JOB_PRIORITY=normal`, off by default). The
+  title asks the highest priority for 14 threads (13 of them are its job workers), and the cap of
+  simone holds them at above normal. With the switch they run at normal, beside the record threads
+  of the title and below the replay pool. The audio threads and the threads that record or submit
+  command lists keep their priority. The three states of a test took turns in one run. At a stand
+  the mean frame was 1.2 ms shorter with the switch (36.8 against 38.0 ms). In a drive no gain was
+  shown: all processors stay busy, and then the job threads wait in place of the record threads. No
+  shader recompile.
+- The INFO line `ordering points a frame` now ends with the time a frame in which the graphics queue
+  stands at a wait for the copy queue. The number is an upper bound. The adaptive frame cap does not
+  use it.
+- A count of the graphics pipelines in use, and a release of unused pipelines
+  (`SIMONE_PIPELINE_RELEASE`, off by default). The driver has a fixed space for shader code
+  (1,024 MiB with the profile of `simone.exe`). When it is full, the device is removed
+  (`0x887A0005`) and Windows writes no event. A probe outside the build showed this at 3,072
+  drawn pipelines and 512 MiB. A session of 5 h 14 min ended with this code with 3,831 graphics
+  pipelines drawn and none released. That the space was the cause in the session is likely, not
+  proved. In a long session the card memory that no pool
+  names grows (1,162 MB to 1,858 MB in 5 hours in one session), and the streamed textures lose
+  this memory. A probe outside the build showed the cause and the limit of a fix. The driver
+  takes card memory at the first draw with a graphics pipeline. It gives nothing back when the
+  pipeline is released. But a new pipeline uses the memory of a released pipeline. Thus a release
+  cannot lower the memory, but it can stop the growth.
+  The count is in each run: simone notes the second of the world in which a list last changed to
+  each graphics pipeline. The INFO line `card memory, pipelines in use, last minute` gives the
+  graphics pipelines alive and the number that a draw used in the last 10, 30 and 60 minutes of
+  the world (the time in a pause does not count). A thread of its own makes the count. The cost
+  at a change of pipeline of a list is one read, and one write in the first change of each
+  second. A draw without a change of pipeline has no cost.
+  The count rule: with `SIMONE_PIPELINE_RELEASE=count` (3,000) or `count:<n>` (1,000 to
+  20,000), simone releases nothing until more than n graphics pipelines that draws used have a
+  host object. Then the same thread releases the ones with no use for the longest time, until n
+  minus 100 are left. It does not release a pipeline that a draw used in the last 10 minutes of
+  the world, unless more than n plus 400 stay. In that case it releases the oldest of them down
+  to n plus 300, but never one that a draw used in the last 60 seconds.
+  The age rule: with `SIMONE_PIPELINE_RELEASE=1` (60 minutes) or
+  `SIMONE_PIPELINE_RELEASE=<minutes>` (5 to 240), the thread releases the graphics pipelines
+  that no draw used in the last N minutes of the world. It does this also when the space has
+  room. In one session with 30, simone released 2,350 pipelines and made 1,490 of them again.
+  This took 25 s of the thread of the game in 3 h 35 min, one time 1.3 s.
+  For both rules: the thread releases 8 objects each 25 ms, one time each minute. The next draw
+  with a released pipeline makes it again from its blob on the thread of the game, before the
+  draw. The age rule also keeps such a pipeline for 2 hours of the world. simone does not
+  release compute pipelines, pipelines whose draw must not be lost, and pipelines that no draw
+  used in this run. The minute line gives the drawn graphics and compute pipelines with a host
+  object. It also splits the time of the pipelines made again into the read of the blobs and
+  the creation in the driver. Each one that takes 40 ms or more has an INFO line (the first 256).
+  A list keeps its own reference to the pipeline object that it set, so a release
+  cannot remove an object that the card still needs. Lists and the draw state now name a host
+  pipeline by a number of its own, not by the address of the host object. The INFO line
+  `card memory, pipeline release` gives the released pipelines and the card memory before and
+  after. With the switch on, each draw has two more reads, and a change of pipeline takes a read
+  lock. One run of the count rule with `count:1000` in the game released 106 pipelines, with no
+  error and correct pictures. No released pipeline was asked for again in that run. Thus the split
+  of the time is not tested in a game.
+  `docs/environment-variables.md` describes the switch. No shader recompile follows from this
+  change.
+- An adaptive frame cap: `SIMONE_FRAME_CAP=<low>-<high>`, for example `25-30`. simone starts at
+  the low number. It takes the high number when the frames of play have clear room for it, and
+  the low number again when they do not. A single number works as before. It is off by default.
+  Two runs in the game on the test route (2026-12-26) gave these results. With `18-22`, the cap
+  took the high number in the first stand and the low number at the drive. It took the high number
+  again 52 s after that and held it to the end, with no error. With `25-30`, the cap did not take
+  the high number. The work of a frame was 35 to 41 ms, and a step up needs 29.0 ms. In a room
+  with a light view, the step up came but often did not hold. Runs with a fixed 30 showed that
+  such a view holds 29 to 30 frames a second, also with stretches of late frames. After one long
+  frame the queue of frames of the title is empty, and each flip is a little late. Thus late
+  frames are no longer a reason for a step down. At the high number, a late flip now starts a
+  refill of the queue: each tick comes 2.7 ms later, for 20 frames at the most. In a run of 22
+  minutes, most of it in a room, the cap held 30 for 893 s. The rule before held it for 44 s in
+  the same run.
+  The frame rate cannot show the room, because the cap holds it. Thus simone measures the work of
+  each frame: the larger of the time from one present to the next without the sleep of the cap,
+  and the busy time of the card in the same time. With 30 as the high number, a step up looks at
+  the last 10 seconds of play. The mean work of these frames must be 30.7 ms or less, and at most
+  5 % of them may need more than 34.0 ms. Before, 95 % of the frames had to need 29.0 ms or less.
+  Views with a card time of 30 ms thus stayed at 25, although such views hold 29 to 30 frames a
+  second.
+  A step down does not count the ticks of a refill. A frame that waited for its tick counts with
+  33.3 ms at the most. Before, the refill ticks of 36.0 ms brought step downs by themselves: in one
+  case 32 of the last 45 frames were such ticks and 5 were late. A step down also comes when the
+  last 300 frames of play (10 seconds) took more than 34.5 ms each on average. This count takes
+  every frame as it is. Thus a load that is too slow for 30 does not stay there because of the
+  refill ticks. A refill now rests for 150 flips after each run. Before, one refill came after
+  the next in one view, and that view ran at 28 frames a second although its frames needed 25 to
+  29 ms.
+  A step down comes when the last 45
+  frames of play, or fewer, took 100 ms more than 33.3 ms for each of them (less than 28 frames a
+  second). A load of 40 ms a frame steps down after 0.6 seconds. One long frame, or a few, do not
+  cause it. After a step down,
+  simone waits 30 seconds or more before the next step up, and the wait doubles when a step up
+  fails. The wait does not double for a step up that fails in the first 30 seconds after a
+  pause, the map or a load. Loads and menus cause no step.
+  The log has one line for each step and one line each minute with the time at each rate, the
+  late frames and the refills. This change needs no shader recompile.
+- The upload by block leaves out the read of the blocks that the title did not write
+  (`SIMONE_UPLOAD_WATCH`, on by default, `0` or `off` turns it off). `SIMONE_UPLOAD_BLOCKS` sends
+  only the changed blocks of a buffer, but it must find them first. With the switch on, the layer
+  asks the write watch of Windows for the pages that the title wrote. Then it reads and compares
+  only the blocks in those pages. If a buffer has no write watch, or if Windows refuses a query,
+  the layer reads the whole buffer, as with the switch off.
+  In one run each, the read, the compare and the queries used 74 to 81 ms of processor time in
+  each second with the switch on (387 to 396 MiB compared). They used 157 ms with the switch off
+  (343 MiB compared). These are full minutes. No gain in the frame time was shown.
+  The layer sends only bytes that it read. If the card gets the right to write a copy while the
+  layer reads the buffer, the layer drops the sums and reads the whole buffer again. A unit test
+  with real watched memory forces this case. A file that Windows reads directly into title memory
+  is noted as a write after its bytes are in, because Windows can report the page too early.
+  Taken buffers and readback buffers go up whole, as before.
+  `SIMONE_UPLOAD_WATCH=check` also reads the blocks that it can leave out and compares them with
+  their sums. An ERROR line that starts with `SIMONE_UPLOAD_WATCH=check` reports a block that
+  changed with no write reported. The minute line of the uploads gives the counts of the last
+  minute and the counts since the start. `docs/environment-variables.md` describes the switch.
+  A check run of 3 minutes with a drive in a car found 0 blocks that changed with no write
+  reported, and 11 blocks that changed in a write that raced with the read. That run and two runs
+  with the switch at `1` (the save page and a drive in a car) gave no error line. The pictures of
+  the two runs with `1` were correct. No shader recompile.
+- The sampler (`SIMONE_SAMPLE`) also lists, for the replay threads, the callers of the functions
+  that allocate and copy memory.
+- A measurement tool that compares the old path and the new path of a cut of the replay in one
+  run (`SIMONE_CUT_AB`, off by default). The paths change in turns of some frames. One time each
+  minute a line gives the processor time for each draw of both arms and their difference. Two runs
+  cannot show a gain of some percent, because the place and the load differ between them. The
+  value `each` measures each cut by itself.
+  `docs/environment-variables.md` describes the switch. No shader recompile follows from this
+  change.
+- Fewer bytes go to the card for buffers that the title writes and the card only reads
+  (`SIMONE_UPLOAD_BLOCKS`, on by default, `0` or `off` turns it off). At each close of a write
+  lock on such a buffer, the layer sent the whole buffer to its copy on the card. Now the layer
+  reads the buffer one time, makes a sum of each block of 4 KiB, and sends only the blocks whose
+  sum is not the sum of the last upload. Changed blocks that are neighbours go up as one copy.
+  The whole buffer goes up at the first compared upload, when more than half of it changed, and
+  at each 64th compared upload. A buffer that changes always stops the compare for 16 to 256
+  uploads and then tries again. Buffers below 64 KiB and above 4 MiB go up whole, as before. The
+  compare stops for a buffer when the card can write its copy. Buffers that the card writes (the
+  taken buffers of the write-combined heap and the readback buffers) are not compared, because
+  their copies do not hold the bytes of the last upload. The sum is a universal hash with a
+  random key and 128 bits. Two different blocks get the same sum with a chance of at most 1 in
+  2^64. The sums use 16 bytes for each 4 KiB of a compared buffer, and each thread that uploads
+  keeps a copy of the largest buffer that it compared (4 MiB at most). `SIMONE_UPLOAD_BLOCKS=check`
+  compares each upload with the whole buffer, reads a copy back from the card at most one time
+  in 50 ms, and writes an error line when the copy is not the whole buffer. The check mode is
+  not for play, because each read waits for the card. One log line a minute gives the bytes
+  asked, the bytes compared, the bytes uploaded and the time in the compare. Not tested in a
+  game. No shader recompile follows from this change.
+- New measurement tools for the replay threads (`SIMONE_DEFER_RECORD`). `SIMONE_REPLAY_COST=1`
+  puts up to four lines into the 5 second report. Line 1 gives the processor time of the replay
+  jobs for each draw or dispatch (the processor time of the thread, without the time that the
+  thread waits for a processor). Line 2 gives the reads of title memory in place by size, and the
+  reads of more than 64 KiB by their maker. Line 3 gives the closes of write locks on buffers and
+  the uploads that follow. Line 4 compares each upload with the last upload of the same buffer in
+  blocks of 4 KiB. The tool names a buffer by a number that no other buffer gets. Thus a new
+  buffer at the address of a released buffer counts as a first upload. For line 4 the tool reads
+  each buffer a second time, so the switch is not for play. `SIMONE_SAMPLE=1` has a new scope
+  `replay threads` in its report: the samples at work by leaf, by function in the stack, and by
+  the module outside `simone.exe` with the function of `simone.exe` that called into it. Without
+  the switches nothing changes. No shader recompile follows from this change.
+- The replay of a barrier call with up to 8 groups builds the groups on the stack. Before, each
+  such call made a vector on the heap. The calls to the host are the same, also with
+  `SIMONE_BARRIER_DEDUP`: a unit test compares the groups of the two forms. A run of calls that
+  `SIMONE_BARRIER_JOIN` joins keeps the vectors. The gain is small and was not measured alone. No
+  shader recompile follows from this change.
+- Less processor time in the replay threads (`SIMONE_DEFER_RECORD`): the name of a pipeline is a
+  shared text now. A list keeps the names of the pipelines that it binds, for the reports of a slow
+  submission and of a device removal. The first bind of a pipeline in a list made a copy of the
+  name on the heap and compared it with the names that the list had, and a frame has many lists.
+  In a sampled stand in the world this was 2.0 % of the processor time of the replay threads
+  (about 0.04 processor). Now the list keeps a second reference to the same text, and the sampler
+  finds no time there. The reports show the same text. The picture does not change. No shader
+  recompile follows from this change.
+- A pause page that stays blank while the stream memory pool is at a limit of simone: a warning,
+  three remedies and counters. No shader recompile follows. Lab runs of the game
+  showed the three remedies and correct menu pages. A session of some hours is not tested. The
+  unit tests replay the owner session of 2026-12-25 and runs of 2026-12-26.
+  - `SIMONE_STREAM_PAUSE_RAISE` (on by default, `0` turns it off): simone looks at the pool one
+    time each second. When 5 looks of a pause in a row had a refusal for the budget and the pool's
+    use was less than 64 MiB below the limit of the pause loan, the log has one WARN line for that
+    pause (`the title is paused for ... and stands at the pause's limit`). The line gives the
+    pool's use, the limit, the refusals, the loans, the hand-outs and the releases. From that look
+    simone raises the limit by 64 MiB at each second with a refusal, up to the title's own budget,
+    for that pause only. simone does not raise the limit above the title's own budget. The pool of
+    the title has that size on its console. simone does not know the behaviour of the title with a
+    larger pool budget. The card has no memory for more. With the default loan the limit is the
+    title's own budget already, so the raise applies only when `SIMONE_STREAM_PAUSE_LOAN_MB` names
+    a smaller loan. With `0` the WARN line comes also.
+  - `SIMONE_STREAM_PAUSE_COVER` (on by default, `0` turns it off, needs
+    `SIMONE_STREAM_BUDGET_STARVE`): the end of a pause. Before, the title saw the lowered budget
+    again, and a pool above its budget got no hand-out until the title gave back all that the
+    pause lent. In one session the title gave back 140 MB in less than 6 seconds, down to a
+    budget that starved it. In one run with a fixed budget, a minute of the world after a load
+    had no hand-out and 63 million refusals. Now the first request or release after each pause
+    raises the pool budget to the first step of 64 MiB at or above the pool's use, also when the
+    world before the pause was not starved. The limit is the room of the card, or 320 MiB above
+    the start value without room. Above this limit the rule before applies: the title gives
+    memory back, and simone raises the budget to the use when the use does not go down for 6
+    seconds, or after 30 seconds. The budget comes down again only in steps, when the card is
+    over its target and the title leaves a step unused. The rule does not apply with a fixed
+    `--stream-budget`. The log has an INFO line
+    (`pool budget put up from ... at the end of a pause`).
+  - `SIMONE_STREAM_BUDGET_STARVE` has a second measure for a starved title. One run stayed at
+    2,587 MB of a pool budget of 2,588 MB for two minutes. It had 7,449 refusals each second,
+    below the 20,000 of the first measure, and it got no step. It had 218,969 hand-outs
+    (22,187 MB) in one minute and gave back as much. Now the title is starved also when the last
+    20 seconds had 10,000 hand-outs or more, the pool was less than 128 MiB below its budget in
+    15 of the seconds, and 3 or more of those seconds had a refusal. A stand with room has 400 to
+    900 hand-outs in 20 seconds. A drive with room in the pool is not near its budget. The limits
+    of the step do not change: room on the card, or 320 MiB above the start value, and no step
+    back for 900 seconds. The two log lines of a starved title give the hand-outs and the measure
+    that applied. The minute line `streamed memory, last minute` gives the figures of this
+    measure after `turn-over:`: the seconds that counted, the seconds with the pool near its
+    budget, how many of those had a refusal, and the largest number of hand-outs in 20 seconds.
+  - The line at 10 seconds into a pause and the line at the end of a pause now give the
+    hand-outs and the releases of the pause (count and MB) and the MB of a raise of the limit.
+  - A diagnostics build adds the counts of the title's fit of mip level caps to the minute line
+    `streamed memory, last minute` and to the lines of a pause: the calls, the calls with a
+    shortfall, the MB of the shortfall for each such call, the MB that the lowered caps save, and
+    the calls with a shortfall that lowered nothing. A release build has no hook on this function.
+  - The line `the card is over its target with no kept textures` came each 5 seconds in a loaded
+    scene. It now comes when the state starts, then one time each 60 seconds at the most with the
+    number of back-offs that had no line, and one time when 60 seconds had no back-off. The count
+    of back-offs in the minute line does not change.
+- Less work for the card from ordering points (barrier calls and starts of host command lists).
+  A study counted about 700 of them in a frame. No shader recompile follows.
+  - `SIMONE_BARRIER_DEDUP` (on by default, `0` turns it off): a global barrier that has the four
+    values of an earlier global barrier of the same host `Barrier` call is not given to the host.
+    Two equal entries of one call state the same order, so the effect is the same. In one capture
+    of 2.5 frames, 1,249 of 3,086 global barriers were repeats.
+  - `SIMONE_BARRIER_JOIN=1` (off by default): barrier calls of the title that follow each other
+    with no command between them go to the host as one call. This works with `defer_record` only.
+    simone does not join calls with a depth twin, calls that name the same texture, or calls with
+    more than 256 groups together.
+  - `SIMONE_SKIP_IDLE_LISTS=1` (off by default, a test switch): a host list with no work is not
+    given to `ExecuteCommandLists`. With this switch the pause menu does not show, so do
+    not use it for play. The gain is about 0.1 ms of card time a frame.
+  - `SIMONE_SYNC_PROBE=<draw phase>:<dispatch phase>` (off by default, needs `SIMONE_GPU_PASSES`):
+    a probe that measures in one run the card time of one more global barrier before a draw,
+    before a dispatch, and of one more host list. The run goes through four arms in turn, and a
+    log line each minute gives the costs in microseconds.
+  - Each minute the log line `ordering points a frame` gives the host lists, the
+    `ExecuteCommandLists` calls, the barrier calls and the barriers of a frame, and how many each
+    of these switches removed.
+  - Lab runs of the game used these changes with no error. `docs/environment-variables.md` has the details.
+- simone gives the card buffers of each life their own heaps (`SIMONE_HEAP_LIFE`, on by default,
+  `0` gives one pool as before). Tested in lab runs of up to 24 minutes, not in a long session. A heap goes back to the system only when it
+  holds no buffer, and simone never moves a buffer. Before, the placed card buffers were in one
+  pool of heaps of 128 MiB, and each heap came to hold buffers of all lives. In two sessions of 5.4
+  and 7.4 hours on a card of 8 GB, the heaps of the peaks stayed for the last 4 hours (10 and 12
+  heaps), with 401 and 572 MB of free space in them in the mean of that time. The card was over its
+  target for most of that time. Now the card kind has four pools. `card frame` holds the buffers
+  that live for a few frames (the scratch, the decoded inputs and the instance arrays of ray
+  tracing) in heaps of 64 MiB. `card stays` holds the buffers that live as long as the run (the
+  indirect arguments of a command list, the empty top level structure) in heaps of 32 MiB. `card
+  geometry` holds the chunks of streamed geometry in heaps of 32 MiB. `card ray tracing` holds the
+  structure memory, the prebuilt structures and the positions of ray tracing in heaps of 32 MiB.
+  The upload, read-back and shared kinds do not change. The smaller heap gives the gain: a heap of
+  8 geometry chunks becomes empty where a heap of 32 chunks does not, and a buffer that stays holds
+  32 MiB and not 128 MiB. The split makes the smaller heap possible: the frame buffers have their
+  own heaps and their own spare, so the work of a frame makes no heap. Only `card frame` keeps a
+  spare. The four card pools share the bound of `SIMONE_HEAP_KEEP_MB`, a quarter each. Each of the
+  three pools with no spare keeps at least one empty heap for `SIMONE_HEAP_KEEP_SECONDS` (20 s)
+  after the heap became empty, also while the card is over its target, where the bound is 0.
+  Without this rule, a pool that needed one chunk more than its heaps hold made a heap and
+  released it again each time that the chunk came and went. In the model of the unit tests, a
+  chunk that comes and goes 10 times made 12 heaps without the rule and makes 2 with it.
+  `SIMONE_HEAP_KEEP_MB=0` turns this rule off too. The rules for the release of a heap are the same
+  code for each pool. At the worst the card pools hold 224 MiB in four almost empty heaps and one
+  spare, where the one pool held 256 MiB. On a card over its target the three kept heaps add at
+  most 96 MiB (3 x 32 MiB) to this, each for 20 s. The price is more heaps made, each a driver call
+  on the thread that needs the buffer. A model of a session of 4 hours with invented lives held 199
+  to 337 MB less than the one pool and made 58 to 68 heaps against 11 (1 of them for frame
+  buffers). Without the kept heap of the three pools, the same model held the same memory and made
+  58 to 75 heaps. The model has steps of one minute and the kept heap stays for 20 s, so the model
+  shows only a part of the effect of this rule. `SIMONE_HEAP_LIFE_MB` (four sizes in MiB,
+  `frame,stays,geometry,ray tracing`, default `64,32,32,32`) sets other heap sizes for a trial. With the switch on, the two minute
+  lines of the buffer heaps start with `placed-buffer heaps by life` and give each count for each
+  pool, with the heap size of the pool. With `0`, the lines and the behaviour are as before. No
+  shader recompile follows from this change.
+- simone moves shown textures out of nearly empty texture heaps, so that these heaps go back to
+  the system (`SIMONE_HEAP_MOVE`, on by default, `0` turns it off, `mip` moves only the textures of
+  mip handles). A heap goes back to the system only when it is empty. In a session of 5 hours on a
+  card of 8 GB the free space in the heaps of simone grew from 181 MB to 1155 MB (732 MB of it in
+  the texture heaps), with 547 MB of streamed textures alive and the card over its target. The
+  rule by heap (`SIMONE_KEPT_BY_HEAP`) can only empty a heap that holds kept textures alone. Now,
+  while the card is over its target and that rule did not give sufficient heaps back, a thread
+  (`simone-heap-mover`) selects the heaps that hold the fewest shown bytes. For each texture in
+  them simone makes a texture of the same shape in a different heap that exists, copies each level
+  on the card and shows the copy. The slots keep the old texture until the copy runs, as for a
+  change of a mip handle. The thread moves at most 16 textures and 8 MiB each 50 ms. The textures
+  of loaded handles are moved too. simone does not move a texture of a view that the title placed,
+  a texture that the title reads, a texture with a change on its way, a texture that two handles
+  show, a 1D texture, a multisample texture, or a texture of a loaded handle that has or had a
+  resource object. The old texture of a loaded handle stays in its usual state during the copy. A
+  texture that finds no place in a heap that stays is not moved in this step (at most 4 such
+  textures in a step). When simone moved no texture out of a selected heap for 2 seconds and two
+  passes over the handles, it leaves this heap alone for 60 seconds and selects a different one.
+  Two rules stop heaps that go back and are made again at once. A test of an earlier mover made
+  85 heaps in 5 minutes
+  (the longest call 37 ms, on the thread that needed the texture), because it made a pool full and
+  each texture that found no room then made a heap, which went back when its textures were
+  released. Rule 1: simone clears a heap only while the other heaps of the same pool keep the
+  size of one heap free after the move. simone drops the kept textures of a heap only while the
+  other heaps of the same pool have at least the free space of this heap. Thus a heap with 60 MiB
+  of kept textures goes back when the other heaps have 4 MiB free, and a heap that is almost all
+  free space stays while it is the room of its pool. Rule 2: simone holds a heap that it
+  made while the card was over its target for a texture that found no room. The next such
+  textures go into it. The hold ends 20 seconds after the last texture went into the heap, or
+  60 seconds after it when the other heaps of the pool have less than the size of one heap free.
+  A texture that the mover puts into the heap does not make the hold longer.
+  New log line `heap mover, last minute` (INFO, once a minute, after `texture heaps, last
+  minute`): the textures and MB moved, the textures that found no place, the heaps cleared, left
+  alone and made, the heaps held, the steps of the thread with the longest step, the heaps that
+  the budget asks back, and the free MB of each pool. With `SIMONE_HEAP_MOVE=0` no texture is
+  moved and the two rules do not apply.
+  Cost: at most one heap (64 MiB) for each pool stays longer than it would stay without the
+  rules. A moved texture costs one placement on the thread of the mover and one copy on the card
+  in the next drain. Limits: the mover handles the texture heaps only. In the session above,
+  423 MB of the 1155 MB of free space were in the heaps of buffers, geometry and ray tracing
+  structures, which the mover does not handle. Each heap that goes back lowers the free space
+  that the rule of the free space counts, so the store of kept textures can become smaller while
+  the card is over its target. Not measured: this change had no game run. Runs of the earlier
+  mover (without the two rules, without the textures of loaded handles) moved 717 textures with
+  correct pictures. No shader recompile follows from this change.
+- The heaps of the streamed textures give memory back when the card is over its target
+  (`SIMONE_KEPT_BY_HEAP`, on by default, `0` gives the rule before). Before, simone dropped the
+  oldest kept textures until the heaps had the free space that the budget asks for. The kept textures
+  lie between the shown textures, so no heap became empty and no memory went back to the system. A
+  session of 2 h 48 min on a card of 8 GB ended 516 MB over the target, with 861 MB of free space in
+  the heaps and with no kept texture. Now a look at the card's memory has two aims. With the use above
+  the target, simone drops the kept textures of the heaps that hold only kept textures, the heap with
+  the fewest kept bytes first, until the use is one heap below the target. An empty heap goes back to
+  the system. Then simone holds the free space in the heaps as before, but never more than the
+  reserve of the budget. New log line `texture heaps, last minute` (INFO, once a minute): for each
+  pool the heaps, how full they are, what the heaps under half full hold, and the time of the
+  placements with and without a new heap. The line `mip textures, last minute` shows the heaps that a
+  drop emptied. New switch `SIMONE_TEXTURE_HEAP_MB=<8..256>` for the size of a heap (default 64, as
+  before). Cost: each texture that simone makes, drops or keeps does one more operation on a map of
+  the heaps below a lock of its own. This time was not measured apart. The placement of a texture in
+  a heap takes 20 to 35 microseconds. A look that asks for a heap back reads that map once (tens of
+  heaps). A look with the card below its target costs the same as before. Measured with this change
+  alone on an RTX 4060 with 8 GB (a stand in the world, a test ballast of 1700 MB for 200 seconds,
+  one run for each rule): 1 heap of 13 went back, and 312 to 381 MB stayed free in the heaps (no heap
+  and 316 to 480 MB with the rule before). The nearly empty heaps hold textures that the title shows,
+  and a drop of kept textures cannot empty them. In a walk of 22 minutes with a test ballast of
+  1450 MB (one run for each rule, the same exe), in the minutes of the world with the card over
+  its target: with the new rule simone held 7 to 125 MB of kept textures, the title read 372 MB in
+  a minute as a mean of 5 minutes, and the card was 625 to 670 MB over its target. With the rule
+  before, simone held 0 to 5 MB, the title read 2305 MB in a minute as a mean of 8 minutes (2018
+  MB in the 5 minutes in the same room), and the card was 761 to 829 MB over its target. No heap
+  was made in the ballast of either run. Limits: the two runs started equal (6071 and 6157 MB in
+  use, 611 and 608 MB kept, 25 heaps), but they did not take the same way. With the new rule a
+  menu stayed open for the first four minutes of the ballast. With the rule before, the player
+  left the house in the last three minutes of the ballast, and the stream budget went 5 steps down
+  (2 steps with the new rule), which makes more reads too. The run with the rule before ended with
+  a device removal (0x887A0005) five minutes after the ballast was given back, with the card below
+  its target. The cause is not known. With both rules the card stays over its target in this test.
+  No shader recompile follows from this change.
+- Card memory in a long session: a new log line each minute, and a trim in a pause. In a session of
+  5 hours on a card with 8 GB, the card memory that no pool of simone names grew from 1,162 MB to
+  1,858 MB. The streamed textures lost this memory. The release log did not show the owner. The
+  possible owners are the pipelines, the command allocators and the host command lists: simone
+  kept each of them until the end of the run, and a command allocator keeps the memory of the
+  largest command lists that it held.
+  The new INFO line `card memory, owners outside the pools` gives, for each minute: the number of
+  live graphics and compute pipelines and of pipelines made in the minute, the command allocators
+  (alive, free, and not used in the last 5 minutes of the world), the host lists (alive, idle, and
+  not used), the card memory that no pool names, and the shared memory of the PC in use.
+  The trim: when the game is paused for 5 seconds, simone releases the free command allocators and
+  the idle host lists that the world did not use in its last 5 minutes. simone keeps all that the
+  world used at the same time in these 5 minutes, and 16 direct allocators, 4 copy allocators and
+  32 lists more. Thus the first frames after the pause do not make these objects again. A thread
+  of its own releases 8 objects each 25 ms, only while the game is paused, and only objects whose
+  work on the card is finished. Two frames after the last release, the INFO line `card memory,
+  pause trim` gives the number of released objects and the card memory in use before and after.
+  With this line, a session shows if the allocators and the lists hold much card memory. The
+  quantity of memory that the trim gives back is not measured yet. simone does not release
+  pipelines. `SIMONE_PAUSE_TRIM=0` turns the trim off. `SIMONE_PAUSE_TRIM=all` is a measurement:
+  it releases each free allocator and each idle list in a pause, and short stops are possible
+  after the pause. `docs/environment-variables.md` describes the switch. No shader recompile
+  follows from this change.
+- Card memory: simone tells Windows which memory must stay on the card. When the process uses
+  more card memory than its budget, Windows moves a part of that memory to the memory of the PC.
+  The card then works slowly with that part. Before, each heap and each resource of simone had the
+  same priority, so Windows could move a render target as easily as a texture of a far object.
+  Now simone calls `ID3D12Device1::SetResidencyPriority` one time for each heap and each
+  committed resource that it makes on the card. The high priority goes to the memory that each
+  frame needs: render targets, depth textures, textures with unordered access, the heaps of the
+  alias pool, the heaps of targets among the placed textures, the textures of frame generation
+  and of the sharpening pass, the fed graphics heap, the host copies of title memory, the memory
+  for binding, the ray tracing memory, upload memory on the card and the card heaps of placed
+  buffers.
+  The chunks of streamed geometry are in these buffer heaps, and a priority applies to a whole
+  heap, so they have the high priority too. Streamed textures and kept mip textures keep the
+  default priority. Diagnostics memory and a kept empty heap of placed buffers get the low
+  priority. Memory in the PC gets no priority. The priority is a hint for Windows. It does not
+  change the picture, and it changes nothing while the card has free memory. The effect on a
+  full card is not measured yet. `SIMONE_RESIDENCY_PRIORITY=0` gives the old behaviour. No shader
+  recompile follows from this change.
+- Card memory: the heaps of placed buffers have two new log lines, and an empty heap can stay for
+  a short time. simone cuts small host buffers from heaps of 128 MiB. An empty heap was released
+  at once, except one spare of each kind. When the need for buffers moved by more than one heap,
+  simone released a heap and made a heap again a short time later. Each make call is a driver
+  call on the thread that needs the buffer. Now a kind keeps at most `SIMONE_HEAP_KEEP_MB` (256)
+  of empty heaps past the spare, each heap for `SIMONE_HEAP_KEEP_SECONDS` (20) after it became
+  empty, and simone takes a kept heap before it makes a heap. While the card memory in use is
+  above the target of simone, the card kind keeps `SIMONE_HEAP_KEEP_FULL_MB` (0, thus no heap):
+  simone releases the kept card heaps at the next look, at most 1 second later. Thus the free
+  space in these heaps on a full card is not larger than before. `SIMONE_HEAP_KEEP_MB=0` gives the
+  old behaviour. Each minute the log has the line `placed-buffer heaps of 128 MB, last minute`.
+  It gives for each kind the heaps held, the empty heaps, the heaps made with the time of the
+  make calls and the longest call, the heaps released, the heaps made at most 60 s after a release
+  of the same kind, and for the kept heaps the number used again and the number released without
+  use. The line `placed-buffer heaps of 128 MB, their fill` gives for each kind the number of
+  heaps, the MB taken, the MB free and the number of heaps that are less than 25 % full. It gives
+  the same numbers for each class of use (buffers, geometry, ray tracing, others). The effect of
+  the kept heaps is not measured yet. No shader recompile follows from this change.
+- New switches for the processor time of the record threads of the title. All of them are off by
+  default, because no game run has proved them yet. In a drive on a CPU with 6 cores, all
+  processors that the title can use are busy, and the record threads of the title are ready without
+  a processor for two thirds of the time that they can run.
+  `SIMONE_CPU_SPLIT=<n>` (with `SIMONE_CPU_RESERVE`) keeps the reserved processors free with CPU
+  sets and not with the affinity mask of the process. The threads of the title and the threads of
+  simone that a frame or the sound waits for stay on the processors of the title. The audio decoder
+  threads, the storage workers, the lander and the pipeline workers can also use `n` logical
+  processors of the reserved cores. The background threads of the host D3D12 and the writers of
+  simone run only there. With `1`, the last logical processor gets no thread of the process.
+  `SIMONE_RECORD_PRIORITY=above` gives the record threads of the title one priority step more (above
+  normal, the level of the job threads of the title and of the replay pool).
+  `SIMONE_THREAD_STATS=1` writes log lines `threads, last minute:` with the processor time and the
+  time ready without a processor for each group of threads.
+  `SIMONE_SPLIT_ALTERNATE` and `SIMONE_RECORD_ALTERNATE` change between the two states in one run,
+  as `SIMONE_REPLAY_ALTERNATE` does. The key `alt` of the `SIMONE_FRAME_TRACE` line now reports the
+  alternation that runs. `docs/environment-variables.md` describes all five switches. Without the
+  switches nothing changes. No shader recompile follows from this change.
 - The XMA decoder of simone runs at the highest thread priority while the replay pool runs above
   normal. The default priority of the decoder thread is above normal. With the entry below the
   replay pool runs above normal too, and in a drive all usable processors are busy. The decoder
@@ -495,8 +928,57 @@ minutes at the next start). The shader fixes below cause it. The CVV option unde
   `release_held`. A stage does not include the stages that run inside it. The line also gives the
   lists and the steps of the submissions in a frame, and the time the submission lock is held.
   Without `SIMONE_CARD_TIMES` the cost is one read of a cached flag at each stage.
+- Diagnostics build: the frame capture can save more (`SIMONE_DUMP_SOURCES`, off by default). With
+  it, a capture also saves each texture of the title that a program of the frame reads, the other
+  levels of a colour texture, and the first level of each volume texture as a file of bytes (a
+  colour table). The values line of a capture gives the mean. A debug line gives the place of each
+  member of the shared alias pool on the host. The release build does not change. No shader
+  recompile.
 
 ### Changed
+- The query of the write watch for a submission takes a new number for its second part
+  (`watch.rs`, `ask_once`). The query has two parts, and the lock of the journal is free between
+  them. The second part noted the pages that it found under the number of the first part. A reader
+  of the journal between the two parts would then hold a number as high as the note, and its copy
+  on the card would keep the old bytes of that 64 KiB page until the title wrote the page again.
+  With `SIMONE_UPLOAD_WATCH` off no such reader exists: each user of the journal runs
+  in a submission, and only one submission runs at a time. Thus this change corrects no fault that a player could see,
+  and it does not explain textures that stay old or absent. It keeps the rule safe for a user
+  of the journal on a different thread, and `SIMONE_UPLOAD_WATCH` (now on by default) adds one. The cost is one addition under a lock that the code
+  already holds. Two unit tests with real watched memory show the rule, and the first one fails
+  without the change. Not tested in a game. No shader recompile.
+- Less processor time on the threads of the title when they make views of placed memory: the hash
+  of the shape of a view takes two words at a time (`SIMONE_SHAPE_PAIRS`, on by default, `0` or
+  `off` turns it off). The numbers of the shapes do not change. The gain in a game is not
+  measured. No shader recompile follows from this change.
+- Less processor time on the threads of the title when they record command lists: the state that
+  simone follows for the cuts of a list keeps its memory from one recording to the next
+  (`SIMONE_CARRY_KEPT`, on by default, `0` or `off` turns it off). Before, each recording
+  allocated this state again. The host gets the same commands. The gain in a game is not
+  measured. No shader recompile follows from this change.
+- Less processor time in the replay of the command lists: a use of the host copy of a title
+  texture takes no lock after the copy is made, and a use that only names the copy takes no
+  reference (`SIMONE_HOSTED_ONCE`, on by default, `0` or `off` turns it off). The copy is the same
+  object, and no call to the host changes. A run in the game with the old and new paths in turns
+  shows no gain above the noise. No shader recompile follows from this change.
+- Less processor time in the replay of the command lists: the counts of draws, dispatches and
+  constant views read in place are in 32 stripes, each on its own line of memory
+  (`SIMONE_STRIPED_COUNTS`, on by default, `0` or `off` turns it off). Before, each replay thread
+  wrote the same counter at each of these. The numbers in the reports and in the frame trace do not
+  change. A test on 6 threads that add with no other work gives 79 ns for one add before and 1.8 ns
+  now. A run in the game with the old and new paths in turns shows no gain above the noise. No
+  shader recompile follows from this change.
+- Less processor time in the replay of the command lists: an ask for the host copy of the fed
+  graphics heap takes no reference (`SIMONE_FED_BORROW`, on by default, `0` or `off` turns it off).
+  Before, each such ask wrote the reference count of the one shared copy two times, from 6 replay
+  threads. The copy is the same object, and no host call changes. A test on 6 threads that ask with
+  no other work gives 142 ns for one ask before and 1.3 ns now. A run in the game with the old
+  and new paths in turns shows no gain above the noise. No shader recompile follows from this
+  change.
+- A list call that the title records takes one lock in simone and not two
+  (`SIMONE_DEFER_RECORD=stream`). The record threads of the title make tens of thousands of such
+  calls in each frame. The host commands are the same. `SIMONE_OPT_NOTE_LOCK=0` gives the second
+  lock back, for a measurement. No shader recompile follows.
 - The copies between a depth texture and its colour twin are recorded together for each barrier call of
   the title. Before, each entry of the call moved the twin to a copy state, made one copy and moved the
   twin back. The title names the slices of a small shadow map one by one (3 or 6 entries in one call), or
@@ -654,6 +1136,131 @@ minutes at the next start). The shader fixes below cause it. The CVV option unde
   the COM reference.
 
 ### Fixed
+- The frame generation line with the times between the pictures sometimes gave
+  18446744073709551615 title frames shown late, or generated pictures let go. A second line reads
+  the same two counts and set them back to zero. Each line now keeps what it read before. No
+  shader recompile follows.
+- One refused make call for a heap of placed buffers stopped its pool for the rest of the run
+  (`heaps.rs`). When the host could not make a heap one time, for example because the card had no
+  free memory at that moment, simone made no more heaps for that pool until the exit. From then
+  on, a buffer that found no room in the heaps of the pool became a committed buffer. A chunk of a
+  reserved buffer (streamed geometry, the structure memory and the positions of ray tracing) has no
+  committed form, so each such chunk was refused. Now simone tries the make call again, at most
+  one time in 10 seconds for each pool, so a full card does not get a make call for each buffer.
+  During the 10 seconds the behaviour is as before. The warning in the log (`no heap for placed
+  buffers could be made`) now says what occurs. It comes one time for each row of refusals, and
+  the log has a line when a heap can be made again. This applies to each pool, also with
+  `SIMONE_HEAP_LIFE=0`. Not tested in a game. No shader recompile follows.
+- simone does not release a heap of placed buffers inside the destructor of a buffer of that heap.
+  The host gives the piece of a placed buffer back when it destroys the buffer. If this made the
+  heap empty, simone released the heap inside that call. No fault from this is known. Now simone
+  puts such a heap on a list and releases it at the next look, which comes one time each second
+  while frames are shown. The heap stays in the memory account until then. This applies also with
+  `SIMONE_HEAP_LIFE=0`. Not tested in a game. No shader recompile follows.
+- The copy back of a readback buffer is now valid by the legacy resource state rules. In one run
+  with the D3D12 debug layer (11 minutes), the layer gave 4,029 errors with the id 538: a
+  `CopyBufferRegion` of simone read a card buffer that had the state `COPY_DEST`. A copy of the
+  title wrote the buffer earlier in the same `ExecuteCommandLists` call. simone makes its card
+  buffers with the legacy creation calls, so the legacy state rules apply to them: the copy
+  promotes the buffer from `COMMON` to `COPY_DEST`, and a buffer in a write state is not a valid
+  copy source before the call ends. The global barrier that simone records after the copy of
+  the title gives the card the order of the two copies, but a global barrier names no buffer
+  and changes no state. Now the barrier call that simone records before the copies back holds
+  one more entry for each such buffer: a transition from `COPY_DEST` to `COPY_SOURCE`. simone
+  adds no barrier call and no host list. The entry is there only when the copy of the title and
+  the copy back go to the queue in the same call. The fault is old: the code of the installed
+  version is the same in this part. By the enhanced barrier rules the order was correct before,
+  so the data that the title reads is not expected to change. Not tested in a game. No shader
+  recompile follows.
+- The pool budget for stream memory could leave the title starved on a card below 10 GiB. In a
+  session of 7.5 hours on a card of 8 GB, simone gave four steps of the budget back in one minute
+  because the card was over its target. The card memory in use did not go down: the memory that
+  the title gave back became free space in the texture heaps of simone (650 to 910 MB), and a heap
+  goes back to the system only when it is empty. The last step put the budget 63 MB below the
+  pool's use. Then the scene needed more memory. For 5 minutes the pool was full at the start
+  value of 2,396 MB, and the title was refused 57,000 to 381,000 times each second. The player
+  could not use objects in a house, and the page of the pause that came next stayed blank. No rule
+  raised the budget, because a step up needed room below the target of the card. New rules apply
+  (`SIMONE_STREAM_BUDGET_STARVE`, on by default, `0` gives the rules before):
+  - For the question if the card is over its target, simone subtracts the free space in its
+    texture heaps from the card memory in use. In that session the card was over its target for
+    286 of 444 minutes by the old count and for 45 minutes by the new count.
+  - simone gives a step back only when the pool's use is 64 MiB or more below the budget and the
+    title is not starved. A step down never puts the budget below the pool's use.
+  - simone calls the title starved when 15 or more of the last 20 seconds of the world had a
+    refusal with the pool full, and the 20 seconds had 400,000 refusals or more. The minutes of
+    that session with a correct picture had at most 10,083 refusals each second, in bursts of a
+    few seconds. The minutes with the fault had 39,286 or more. A starved title gets one step up
+    of 64 MiB, also when the card is over its target. The step needs room: the card memory in use,
+    minus the kept textures and the free space in the texture heaps, must be 320 MiB or more below
+    the system's budget for the process. Without this room simone raises the budget to at most
+    320 MiB above the start value (2,716 MB on a card of 8 GB), and no further. After such a step
+    simone gives no step back for 900 seconds.
+  - When the pool's use is above the budget in the world, simone waits while the title gives
+    memory back. simone raises the budget to the use only when the use did not go down for 6
+    seconds, or after 30 seconds above the budget. Before, simone raised the budget after 6
+    seconds in each case, also while the title gave the loan of a pause back.
+  - A pause lends stream memory up to the title's own budget when `SIMONE_STREAM_PAUSE_LOAN_MB`
+    is not set. The default was 384 MiB. What was seen: the blank pause page had used its loan
+    to the last MiB. A test at a different place with no loan at all had 9.5 million refusals in
+    the pause, and the same page opened in 3 seconds. Thus the loan is not confirmed as the cause
+    of the blank page, and the larger loan is a safety measure.
+    `SIMONE_STREAM_PAUSE_LOAN_MB=384` gives the loan before. A pause can now use up to 1.2 GB
+    more card memory than before.
+
+  The log has an INFO line for each new step (`pool budget raised from ... for a starved title`,
+  with the refusals and the card figures) and a line when a starved title gets no step. The minute
+  line now ends with the seconds in which the title was starved. Refusals at this rate do not
+  prove a wrong picture: a test at a stand showed 120,000 refusals each second with a correct
+  picture. Thus the step for a starved title has the limits above. In that test a budget of
+  3,200 MB had 0 refusals with a pool of 2,640 MB, and the card memory in use was about 100 MB
+  higher than with 2,396 MB. The storage reads were 2.6 GB each minute and not 8.5 GB. The frame
+  rate at the stand was not better (one run each). These rules are not tested in a game yet. A shader recompile does not follow from this change.
+- In a pause (the pause menu, the map, a shop menu), the title could keep back loads when simone had
+  lowered its stream budget. simone lends stream memory past the lowered pool budget in a pause
+  (`SIMONE_STREAM_PAUSE_LOAN_MB`). But the title makes two decisions of its own before it asks for
+  memory, and the two use the pool budget value in the memory of the title, which the loan did not
+  change. The title calculates its free pool pages as the budget minus the use. When the use is
+  above the budget, the result is negative. The title then adds no load to the set of loads of that
+  tick, and it lowers the detail limits of the texture owners with the lowest priority. It asks
+  simone for nothing, so the log showed no refusal. Now, while the title is paused, simone sets the
+  pool budget value of the title to the limit of the loan, and it sets the category budgets above
+  32 MiB to the title's own values. simone continues to compare each request with the lowered budget
+  and the loan, so the title cannot get more stream memory than the loan permitted before. When the
+  pause ends, simone writes the lowered pool budget and the lowered category budgets again. simone
+  writes these values only at a request or a release of the title, so a pause without one gets no
+  change. `SIMONE_STREAM_PAUSE_CATEGORIES=0` turns this off. The test switch
+  `SIMONE_TEST_PAUSE_BUDGET_CUT_MB` turns it off too.
+  Limit of the evidence: the code of the title shows the two decisions. No run shows that they kept
+  back the tattoos and the preview pictures that did not appear in a shop menu of one session. In
+  that menu (173 seconds) the pool held 2,415 to 2,535 MiB with a budget of 2,396 MiB. In the same
+  pause the title got 42,233 loans and about 2,000 MiB of stream memory in two minutes, so the two
+  decisions do not stop every load. A category above its budget does not keep back a load by itself.
+  It only selects the texture owners that the title examines in a tick.
+  Effect on memory: in a pause the title can now use the full loan, which is up to 384 MiB of card
+  memory above the lowered budget. The title gives it back after the pause.
+  New log lines at INFO: one at the first request of a pause (`the title is paused: its pool budget
+  is`), one after the pause (`the pause ended: the title's pool budget is`), and the use and the
+  budget of each stream category (`the title's categories`) 10 seconds into a pause, then each 20
+  seconds, and at the end of a pause of 3 seconds or more.
+  No shader recompile follows from this change.
+- With `SIMONE_PIPELINE_WAIT_MS`, simone could drop the decoration draws of a character. The title
+  draws tattoos and other body decorations into the skin textures of a character one time, with
+  the shaders `PS_BakeDecorations_*` and `PS_DecorationBlend_*`. If the pipeline of such a draw was
+  not made in the wait budget, simone dropped the draw, and the title did not make it again. simone
+  protected these draws with a list of 6 shader hashes. The pipeline cache of one installation has
+  338 of these shaders (322 and 16) in 590 pipelines, so 332 shaders had no protection. Now simone
+  finds these shaders by the name that the title gives them, in all builds. A draw with one of them
+  always waits until its pipeline is made, also with its quad mask variant. The hash list now has
+  only the 6 shaders of the lighting lookup tables, because their names have no common start.
+  Limit of the evidence: in one session of 5 hours 26 minutes the title drew 11 decoration pipelines
+  for the first time, and 3 of them had no protection. The title drew all 11 in the first 2 hours 15
+  minutes. It drew no new decoration pipeline in the later visits to the tattoo shop. Thus this
+  fault does not explain tattoos that did not appear in those visits.
+  New log line: a release build now writes one INFO line (`pipeline: a draw dropped`) for the first
+  draw of a pipeline that the wait budget drops, with the names of its shaders. simone writes the
+  line for the first 32 pipelines, and then for pipeline 64, 128 and each subsequent power of two.
+  No shader recompile follows from this change.
 - The adaptive stream budget (`SIMONE_STREAM_BUDGET_ADAPT`) could put the stream pool of the title
   above its budget and leave it there. The title gets no stream memory while the use of its pool is
   above the budget. The log of one session of 2 hours 48 minutes on a card of 8 GB shows this

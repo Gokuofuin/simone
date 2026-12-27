@@ -31,8 +31,38 @@ pub fn restricted_view(process: u64, system: u64) -> Option<(u64, u32)> {
     (mask != 0 && mask != system).then(|| (mask, mask.count_ones()))
 }
 
+/// The processors of the title while the processor split is on
+/// (`SIMONE_CPU_SPLIT`, [`set_title_view`]); 0: no split.
+static TITLE_VIEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The processor split is on (`SIMONE_CPU_SPLIT`): the process keeps the
+/// machine's processors in its affinity mask, and `mask` names the ones the
+/// title and the pools of ours are to count and to run on. From now on
+/// [`affinity_masks`] answers with them, so that every count is what it is
+/// with the hard mask of `SIMONE_CPU_RESERVE`.
+pub fn set_title_view(mask: u64) {
+    TITLE_VIEW.store(mask, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The title's processors with the processor split on ([`set_title_view`]),
+/// else 0.
+pub fn title_view() -> u64 {
+    TITLE_VIEW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The processors of the process's mask `process` that count with the
+/// title's `view`: those of both, or `process` as it is with no view (0)
+/// or with a view that names none of them.
+pub fn viewed(process: u64, view: u64) -> u64 {
+    match process & view {
+        0 => process,
+        both => both,
+    }
+}
+
 /// The affinity mask of this process and of the machine's first group, if
-/// the host tells.
+/// the host tells. With the processor split on ([`set_title_view`]) the
+/// first is the title's part of the process's mask.
 pub fn affinity_masks() -> Option<(u64, u64)> {
     #[cfg(windows)]
     {
@@ -45,7 +75,7 @@ pub fn affinity_masks() -> Option<(u64, u64)> {
         // SAFETY: plain calls with the pseudo handle of this process and valid out pointers.
         let told =
             unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) };
-        (told != 0).then_some((process as u64, system as u64))
+        (told != 0).then_some((viewed(process as u64, title_view()), system as u64))
     }
     #[cfg(not(windows))]
     {
@@ -90,6 +120,26 @@ mod tests {
         assert_eq!(super::restricted_view(0xf000, 0xfff), None);
         assert_eq!(super::restricted_view(0xff, 0xfff), Some((0xff, 8)));
         assert_eq!(super::restricted_view(0x0fff_00ff, 0xfff), Some((0xff, 8)));
+    }
+
+    /// The processor split: the process keeps all twelve processors, and the
+    /// counts are those of the ten that the title has.
+    #[test]
+    fn a_title_view_narrows_the_process_s_mask_for_the_counts() {
+        use super::viewed;
+        // No split: the mask as it is.
+        assert_eq!(viewed(0xfff, 0), 0xfff);
+        // The split of a six-core processor with one core left out.
+        assert_eq!(viewed(0xfff, 0x3ff), 0x3ff);
+        assert_eq!(usable_from(viewed(0xfff, 0x3ff), 0xfff, 12), 10);
+        assert_eq!(
+            super::restricted_view(viewed(0xfff, 0x3ff), 0xfff),
+            Some((0x3ff, 10))
+        );
+        // A process that a launcher narrowed keeps only what it has.
+        assert_eq!(viewed(0x0ff, 0x3ff), 0x0ff);
+        // A view that names none of the process's processors is not used.
+        assert_eq!(viewed(0x00f, 0x3f0), 0x00f);
     }
 
     #[test]

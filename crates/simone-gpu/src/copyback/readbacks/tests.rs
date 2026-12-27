@@ -123,14 +123,69 @@ fn gpu_finished(host: &Host, queue: &ID3D12CommandQueue, lists: &[Option<ID3D12C
     }
 }
 
+/// The debug layer's id of a resource used in a state that does not hold
+/// the use.
+const STATE_FAULT: i32 = 538;
+
+/// One hardware test at a time: they share the device and its messages.
+static HARDWARE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The version of the D3D12 runtime in `D3D12\` beside `simone.exe`
+/// (`apps/simone/src/agility.rs`).
+const RUNTIME: u32 = 620;
+
+/// The host device of a hardware test. A test program has not the two
+/// exports of `simone.exe` that name the D3D12 runtime in `D3D12\`, so
+/// Windows' own runtime makes its device, and the one of Windows 10 has no
+/// enhanced barriers: no host. With a `D3D12\D3D12Core.dll` beside the test
+/// program (and `d3d12SDKLayers.dll` for the debug layer) the loader is
+/// told to take that runtime, which needs Windows' developer mode.
+fn hardware_host() -> &'static Host {
+    static SET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let runtime = SET.get_or_init(|| {
+        let file = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.join("D3D12").join("D3D12Core.dll")))
+            .filter(|file| file.is_file());
+        let Some(file) = file else {
+            return "Windows' own, no D3D12\\D3D12Core.dll is beside the test program".to_owned();
+        };
+        let mut config: Option<ID3D12SDKConfiguration> = None;
+        // SAFETY: plain D3D12 calls before a device is made; the path is a
+        // constant, relative to the program as the loader wants it.
+        let set = unsafe {
+            D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut config)
+                .and_then(|()| config.ok_or_else(windows::core::Error::empty))
+                .and_then(|c| c.SetSDKVersion(RUNTIME, windows::core::s!(".\\D3D12\\")))
+        };
+        match set {
+            Ok(()) => format!("version {RUNTIME} of {}", file.display()),
+            Err(e) => format!("Windows' own, {} was refused: {e}", file.display()),
+        }
+    });
+    eprintln!("D3D12 runtime: {runtime}");
+    crate::host::host().unwrap_or_else(|| {
+        panic!(
+            "no SIMONE D3D12 host: {}. D3D12 runtime: {runtime}",
+            crate::host::no_device_reason_for_test()
+        )
+    })
+}
+
+/// Each list of `writes` copies its ranges into the card copy, and the
+/// list behind them copies them back, all in one `ExecuteCommandLists`
+/// call. With `copied` the lists note their copies as the title's copies
+/// on the card do (`crate::list` `copy_owned`). With the debug layer on
+/// (`SIMONE_D3D12_DEBUG`): the state faults it found in that call.
 fn run_writes(
     host: &Host,
     queue: &ID3D12CommandQueue,
     shadow: &Arc<Shadow>,
     writes: &[&[(usize, usize)]],
+    copied: bool,
     number: u64,
     after_gpu: impl FnOnce(),
-) {
+) -> Option<Vec<String>> {
     // The test fixture initializes the GPU gap but declares only the
     // subsequent GPU writes as part of the production readback submission.
     let seed = upload(host, &[0x11; SIZE]);
@@ -165,6 +220,9 @@ fn run_writes(
                     )
                 };
                 shadow.gpu_writes(&list, start + offset as u64, len as u64);
+                if copied {
+                    list.readback_copied(shadow);
+                }
                 barriers::wait(&list, barriers::Wait::CopyAfter);
             }
             list.close();
@@ -172,12 +230,27 @@ fn run_writes(
         })
         .collect();
     let runs: Vec<_> = lists.iter().collect();
-    let behind = copyback::behind(host, &runs, number, &mut Vec::new()).expect("readback commands");
+    // Every list goes in the call of the list behind them.
+    let behind =
+        copyback::behind(host, &runs, 0, number, &mut Vec::new()).expect("readback commands");
     let mut commands: Vec<_> = lists.iter().map(|l| Some(l.list.cast().unwrap())).collect();
     commands.push(Some(behind));
+    // What the debug layer stored so far is not of the call below.
+    let _ = host.take_messages_for_test();
     gpu_finished(host, queue, &commands);
+    let faults = host.take_messages_for_test().map(|messages| {
+        for (id, text) in messages.iter().filter(|(id, _)| *id != STATE_FAULT) {
+            eprintln!("debug layer, id {id}: {text}");
+        }
+        messages
+            .into_iter()
+            .filter(|(id, _)| *id == STATE_FAULT)
+            .map(|(_, text)| text)
+            .collect()
+    });
     after_gpu();
     lists.last().unwrap().land_readbacks_for_test();
+    faults
 }
 
 const COUNTERS: [usize; 6] = [COPY_BYTES, LANDED_BYTES, BUFFERS, COPIES, LANDED, GONE];
@@ -243,7 +316,7 @@ fn compare_full_object(
     locked(rb, true);
     let list = host.new_list().unwrap();
     list.close();
-    let behind = copyback::behind(host, &[&list], number, &mut Vec::new())
+    let behind = copyback::behind(host, &[&list], 0, number, &mut Vec::new())
         .expect("full-object diagnostic compare");
     gpu_finished(
         host,
@@ -265,7 +338,8 @@ fn compare_full_object(
 #[test]
 #[ignore = "requires a hardware D3D12 adapter with enhanced barriers"]
 fn readback_write_ranges_on_hardware() {
-    let host = crate::host::host().expect("SIMONE D3D12 host");
+    let _one = HARDWARE.lock().unwrap_or_else(|e| e.into_inner());
+    let host = hardware_host();
     let queue = adapter_and_queue(host);
     let mut guest = Guest::new();
     let ptr = guest.pointer().cast_const();
@@ -318,10 +392,16 @@ fn readback_write_ranges_on_hardware() {
         let seq = rb.seq.load(Relaxed);
         let before = counts();
         let number = 2 * i as u64 + 1;
-        run_writes(host, &queue, &shadow, writes, number, || {
+        let faults = run_writes(host, &queue, &shadow, writes, true, number, || {
             assert_eq!(rb.in_air.lock().unwrap().len(), 1);
             guest.fill(cpu_range, 0x7e)
         });
+        // With the debug layer on: no state fault in the submission.
+        if let Some(faults) = faults.filter(|f| !f.is_empty()) {
+            errors.push(format!(
+                "{name}: state faults of the debug layer: {faults:?}"
+            ));
+        }
         check(
             name,
             ptr,
@@ -358,7 +438,7 @@ fn readback_write_ranges_on_hardware() {
     let before = counts();
     let seq = old_rb.seq.load(Relaxed);
     let mut new = None;
-    run_writes(host, &queue, &old, same_list, 7, || {
+    let faults = run_writes(host, &queue, &old, same_list, true, 7, || {
         assert_eq!(old_rb.in_air.lock().unwrap().len(), 1);
         guest.release();
         guest.fill(0..SIZE, 0xa5);
@@ -382,5 +462,101 @@ fn readback_write_ranges_on_hardware() {
         [8, 0, 1, 1, 0, 1],
         &mut errors,
     );
+    if let Some(faults) = faults.filter(|f| !f.is_empty()) {
+        errors.push(format!(
+            "reuse: state faults of the debug layer: {faults:?}"
+        ));
+    }
     assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+/// The rule of the copy behind a submission, judged by the debug layer
+/// (`SIMONE_D3D12_DEBUG=1`; not judged without it). Copies into the card
+/// copy, from one list and from two, and the copy back in one
+/// `ExecuteCommandLists` call: with no note of the copies the layer finds
+/// the buffer in the copy-destination state at the read (its id 538), and
+/// with the note it finds no state fault.
+#[test]
+#[ignore = "requires a hardware D3D12 adapter with enhanced barriers"]
+fn copy_destination_state_on_hardware() {
+    let _one = HARDWARE.lock().unwrap_or_else(|e| e.into_inner());
+    let host = hardware_host();
+    let queue = adapter_and_queue(host);
+    let mut guest = Guest::new();
+    let one_list = &[&[(0, 4), (TAIL, 4)][..]][..];
+    let two_lists = &[&[(0, 4)][..], &[(TAIL, 4)][..]][..];
+    let mut number = 101;
+    let mut judged = Vec::new();
+    for (name, writes) in [("one list", one_list), ("two lists", two_lists)] {
+        for copied in [false, true] {
+            guest.fill(0..SIZE, 0);
+            let shadow = guest.create();
+            let faults = run_writes(host, &queue, &shadow, writes, copied, number, || {});
+            number += 2;
+            guest.release();
+            judged.push((name, copied, faults));
+        }
+    }
+    for (name, copied, faults) in judged {
+        let Some(faults) = faults else {
+            eprintln!("copy-destination state: not judged, the debug layer is off");
+            return;
+        };
+        eprintln!(
+            "copy-destination state, {name}, note of the copy {copied}: {} state faults",
+            faults.len()
+        );
+        for text in &faults {
+            eprintln!("  {text}");
+        }
+        if copied {
+            assert!(
+                faults.is_empty(),
+                "{name}: state faults with the transition: {faults:?}"
+            );
+        } else {
+            assert!(
+                faults.iter().any(|text| text.contains("COPY_DEST")),
+                "{name}: the debug layer found no copy-destination state at the read: {faults:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn runs_in_the_call_of_the_list_behind_them() {
+    // No group closed: every run's list goes in the call.
+    assert_eq!(first_with_behind(&[0, 0, 0], 0), 0);
+    assert_eq!(first_with_behind(&[], 0), 0);
+    // The first run ended at a write and closed its group.
+    assert_eq!(first_with_behind(&[0, 1, 1], 1), 1);
+    assert_eq!(first_with_behind(&[0, 0, 1, 2], 2), 3);
+    // The last run closed its group too: the list behind them goes alone.
+    assert_eq!(first_with_behind(&[0, 1, 1], 2), 3);
+    assert_eq!(first_with_behind(&[0], 1), 1);
+}
+
+#[test]
+fn copy_of_the_same_call_leaves_a_copy_destination() {
+    assert!(left_as_destination(0, 0, true));
+    assert!(left_as_destination(2, 1, true));
+    assert!(left_as_destination(1, 1, true));
+    // A copy of an earlier call: the buffer is in the common state again.
+    assert!(!left_as_destination(0, 1, true));
+    assert!(!left_as_destination(1, 2, true));
+    // Shader writes only.
+    assert!(!left_as_destination(0, 0, false));
+    assert!(!left_as_destination(3, 1, false));
+}
+
+#[test]
+fn one_transition_for_each_copy_destination() {
+    assert_eq!(to_source::<u8>(&[]), Vec::<usize>::new());
+    // Shader writes only, and the check's compares: the wait alone.
+    assert_eq!(to_source(&[(7, false), (8, false)]), Vec::<usize>::new());
+    // One entry for each buffer a copy wrote, in the one call.
+    assert_eq!(to_source(&[(7, true), (8, false), (9, true)]), vec![0, 2]);
+    // A buffer is named once in a call.
+    assert_eq!(to_source(&[(7, true), (7, true), (8, true)]), vec![0, 2]);
+    assert_eq!(to_source(&[(7, false), (7, true)]), vec![1]);
 }

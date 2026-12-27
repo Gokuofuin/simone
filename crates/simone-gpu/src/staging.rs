@@ -173,6 +173,25 @@ impl Staging {
     }
 }
 
+#[cfg(test)]
+impl Staging {
+    /// An arena of plain memory, which stays for the process, becomes the
+    /// current one: a test without a host cuts from it. Where it lies.
+    /// `buffer` is only counted, never asked.
+    pub(crate) fn test_arena(&mut self, buffer: ID3D12Resource) -> *const u8 {
+        let data = vec![0u8; ARENA as usize].leak().as_mut_ptr();
+        self.arenas.push(Arena {
+            buffer,
+            data,
+            used: 0,
+            waiting: 0,
+            sent_in: 0,
+        });
+        self.current = Some(self.arenas.len() - 1);
+        data
+    }
+}
+
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
 /// its own of `len` bytes.
 pub(crate) struct Want {

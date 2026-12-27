@@ -132,6 +132,11 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Of a buffer object's copy: the sums of its last upload by 4 KiB
+    /// block, and the lock its uploads are made under
+    /// (`crate::upblocks`, [`blocks_upload`]). They live and end with the
+    /// copy: a release, a move, another type or size make a new copy.
+    blocks: crate::upblocks::Blocks,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -2046,6 +2051,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            blocks: crate::upblocks::Blocks::new(),
             readback: None,
             held: Default::default(),
         }
@@ -2337,6 +2343,8 @@ impl Shadow {
         // class's rule. The object leaves the class (mirrored from its next
         // lookup); what these shaders write stays in this copy.
         if let Some(object) = &self.uploaded {
+            // (Its uploads compare no block again, `crate::upblocks`.)
+            self.blocks.gpu_may_write();
             object.leave(crate::bufobj::Leave::ShaderWrites);
             list.hold_copy(self);
             return;
@@ -2375,6 +2383,11 @@ impl Shadow {
     /// profile: `copy_jobs` in `take_snapshots`, the loads of the copy).
     pub(crate) fn closing(&self, address: usize, len: usize) {
         if self.owned {
+            // A buffer object's copy named in a GPU write: its uploads
+            // compare no block again (`crate::upblocks`).
+            if self.uploaded.is_some() {
+                self.blocks.gpu_may_write();
+            }
             return;
         }
         let range = (address, address + len);
@@ -2397,6 +2410,10 @@ impl Shadow {
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
         if self.owned {
+            // (As in [`Shadow::closing`].)
+            if self.uploaded.is_some() {
+                self.blocks.gpu_may_write();
+            }
             return;
         }
         if self.mapped {
@@ -3802,11 +3819,304 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
-            owned_upload(&shadow, Upload::Written);
+            written_upload(&shadow);
             crate::bufobj::Closed::Sent
         }
         None => crate::bufobj::Closed::BeforeUse,
     }
+}
+
+/// [`owned_upload`] of the buffer object's copy `shadow` for a write lock
+/// that closed: by 4 KiB block where the object's size allows a compare
+/// (`SIMONE_UPLOAD_BLOCKS`, `crate::upblocks`), else whole, as before.
+fn written_upload(shadow: &Arc<Shadow>) {
+    if crate::upblocks::on() {
+        if let Some(object) = shadow
+            .uploaded
+            .as_ref()
+            .filter(|_| crate::upblocks::sized(shadow.len))
+        {
+            blocks_upload(shadow, object, crate::upblocks::watch_mode());
+            return;
+        }
+        crate::upblocks::plain(shadow.len, crate::upblocks::Plain::Size);
+    }
+    owned_upload(shadow, Upload::Written);
+}
+
+/// The upload of the buffer object's copy `shadow` (of `object`) for a
+/// write lock that closed, by 4 KiB block (`crate::upblocks`): the object
+/// is read once, beside, and only the blocks whose sum is not the sum of
+/// the copy's last upload go to upload memory, as runs, each with its
+/// place in the copy.
+///
+/// With `SIMONE_UPLOAD_WATCH` (`mode`) the write watch is asked first, under
+/// the copy's lock too, and only the blocks written since the asking before
+/// the copy's last compared read are read (`crate::upblocks::Kept::read`):
+/// the rest of what lies beside is then NOT the object's. With its check, or
+/// where the whole object is needed beside (`SIMONE_UPLOAD_BLOCKS=check`, a
+/// diagnostics build's hash of what goes up), the other blocks are read too
+/// and held against their sums.
+///
+/// Under the copy's lock from before the read to the upload's place in the
+/// queue: of two uploads of the copy the one read later is queued later,
+/// and the sums kept are of the one queued last. The read and the sums are
+/// taken with [`OWNED_SENDS`] free; it is held to cut one piece for the
+/// runs, copy them from beside and queue them. The lock order is the
+/// copy's lock, then [`OWNED_SENDS`]; nothing takes the copy's lock under
+/// another lock.
+///
+/// The copy's first upload ([`Upload::First`]) is not under the copy's
+/// lock: it holds [`OWNED_SENDS`] from before the copy is in the table
+/// until its bytes are read and queued ([`first_sends`]). Before the first
+/// compared read of a copy this waits for [`OWNED_SENDS`] once, so that
+/// read is later than the first upload's.
+///
+/// Where the compare is not sure (the object left the class, the copy was
+/// named in a GPU write, also while this reads it), or the copy rests after
+/// misses, the whole object goes up as before ([`owned_upload`], which reads
+/// it whole), still under the copy's lock, and no sums are kept.
+fn blocks_upload(
+    shadow: &Arc<Shadow>,
+    object: &Arc<crate::bufobj::Object>,
+    mode: crate::upblocks::WatchMode,
+) {
+    use crate::upblocks::{Plain, Plan, Run, Watch, WatchMode, Why};
+    thread_local! {
+        // The object as it was read: what goes up is copied from here. It
+        // keeps the length of the largest object the thread compared.
+        static BESIDE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut kept = shadow.blocks.kept();
+    let allowed = !shadow.blocks.gpu() && object.in_class();
+    if let Some(why) = kept.begin(allowed) {
+        crate::upblocks::plain(shadow.len, why);
+        owned_upload(shadow, Upload::Written);
+        return;
+    }
+    if kept.gate() {
+        drop(OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    let (start, len) = (shadow.start as usize, shadow.len as usize);
+    let check = crate::upblocks::check();
+    let fresh = match mode {
+        WatchMode::Off => None,
+        _ => kept.ask(start, len),
+    };
+    let watch = fresh.as_ref().map(|fresh| Watch {
+        start,
+        fresh,
+        verify: check || mode == WatchMode::Check || cfg!(feature = "diagnostics"),
+    });
+    let queued = BESIDE.with(|beside| {
+        let mut beside = beside.borrow_mut();
+        if beside.len() < len {
+            beside.resize(len, 0);
+        }
+        let bytes = &mut beside[..len];
+        let read = {
+            let _reading = crate::replaycost::reading(crate::replaycost::Who::Written);
+            kept.read(bytes, watch, |at, into| {
+                crate::host::read_title((start + at) as *const u8, into)
+            })
+        };
+        if let (false, Some(fresh)) = (read.differ.is_empty(), &fresh) {
+            crate::upblocks::watch_differs(start, len, &read.differ, fresh.asked);
+        }
+        let mut plan = read.plan;
+        let bytes = &*bytes;
+        // `SIMONE_UPLOAD_BLOCKS=check`: the runs against the whole object,
+        // and now and then the copy is read back from the card behind them.
+        if check && !kept.model(shadow.start, bytes, &plan) {
+            plan = Plan::Whole(Why::Fault);
+        }
+        let expected = (check && matches!(plan, Plan::Runs(_)) && crate::upblocks::check_due())
+            .then(|| bytes.to_vec());
+        let whole = [Run { at: 0, len }];
+        let runs: &[Run] = match &plan {
+            Plan::Whole(_) => &whole,
+            Plan::Runs(runs) => runs,
+        };
+        let queued = blocks_send(shadow, bytes, runs, expected);
+        match queued {
+            Queued::Sent { bytes, .. } => crate::upblocks::sent(shadow.len, &plan, bytes),
+            Queued::NoMemory => crate::upblocks::no_memory(shadow.len),
+            Queued::CardWrites => {}
+        }
+        if !matches!(queued, Queued::CardWrites) {
+            crate::bufobj::sent(object, crate::bufobj::Sent::Close, bytes);
+        }
+        queued
+    });
+    if !matches!(queued, Queued::Sent { .. }) {
+        // Nothing went up: the sums are not of what the copy holds.
+        kept.forget();
+    }
+    if matches!(queued, Queued::CardWrites) {
+        crate::upblocks::plain(shadow.len, Plain::Gpu);
+        owned_upload(shadow, Upload::Written);
+    }
+    drop(kept);
+    // (`SIMONE_REPLAY_COST`: the upload is counted as one of the whole
+    // object, with the locks let go.)
+    if let Queued::Sent { again, .. } = queued
+        && crate::replaycost::on()
+    {
+        upload_counted(shadow, again);
+    }
+}
+
+/// What [`blocks_send`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Queued {
+    /// The runs are queued: the bytes that went to upload memory, and
+    /// whether an upload of the copy waited already.
+    Sent { bytes: u64, again: bool },
+    /// Nothing is queued: no upload memory could be made (counted, as
+    /// [`no_upload`]).
+    NoMemory,
+    /// Nothing is queued: the card may write the copy, so the runs are not
+    /// all that differs from it. The whole object must go up from a read of
+    /// its own: `bytes` need not hold more of it than the runs.
+    CardWrites,
+}
+
+/// Queues the runs `runs` of `bytes` (the buffer object of the copy
+/// `shadow`, as it was read, in the runs at least) in one piece of upload
+/// memory, one upload for each run, in one section of [`OWNED_SENDS`].
+///
+/// The flag of a GPU write (`crate::upblocks::Blocks::gpu`) is asked again
+/// under [`OWNED_SENDS`]: the copy can be named in one while the caller reads
+/// ([`Queued::CardWrites`]). A list that writes the copy is submitted after
+/// it was recorded, and its submission takes the queue under this lock, so
+/// an upload queued behind that submission sees the flag here.
+///
+/// `expected` (`SIMONE_UPLOAD_BLOCKS=check`): the copy is read back from
+/// the card behind this upload and held against these bytes
+/// ([`upload_checks`]).
+fn blocks_send(
+    shadow: &Arc<Shadow>,
+    bytes: &[u8],
+    runs: &[crate::upblocks::Run],
+    mut expected: Option<Vec<u8>>,
+) -> Queued {
+    let total: usize = runs.iter().map(|r| r.len).sum();
+    let mut made: Option<crate::staging::Made> = None;
+    loop {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        if total < bytes.len() && shadow.blocks.gpu() {
+            return Queued::CardWrites;
+        }
+        // An upload queued before this one is no longer the copy's last.
+        if !sends.checks.is_empty() {
+            sends.checks.retain(|c| !Arc::ptr_eq(&c.copy, shadow));
+        }
+        let again = crate::replaycost::on()
+            && sends
+                .sends
+                .iter()
+                .any(|send| Arc::ptr_eq(&send.copy, shadow));
+        if total == 0 {
+            if let Some(expected) = expected.take() {
+                sends.checks.push(UploadCheck {
+                    copy: shadow.clone(),
+                    start: shadow.start,
+                    expected,
+                });
+            }
+            return Queued::Sent { bytes: 0, again };
+        }
+        match sends.staging.cut_from(total as u64, &mut made) {
+            Ok(piece) => {
+                let crate::staging::Piece {
+                    buffer,
+                    offset,
+                    data,
+                    arena,
+                } = piece;
+                let mut at = 0usize;
+                for (i, run) in runs.iter().enumerate() {
+                    // SAFETY: the run is inside `bytes`, and the piece holds
+                    // `total` bytes, the runs' lengths one after the other.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr().add(run.at),
+                            data.add(at),
+                            run.len,
+                        )
+                    };
+                    sends.sends.push(OwnedSend {
+                        copy: shadow.clone(),
+                        upload: buffer.clone(),
+                        offset: offset + at as u64,
+                        at: run.at as u64,
+                        len: run.len as u64,
+                        arena: if i == 0 { arena } else { None },
+                        part: i > 0,
+                    });
+                    at += run.len;
+                }
+                if let Some(expected) = expected.take() {
+                    sends.checks.push(UploadCheck {
+                        copy: shadow.clone(),
+                        start: shadow.start,
+                        expected,
+                    });
+                }
+                OWNED_WAITING.store(true, Ordering::Release);
+                drop(sends);
+                // (Made for another length: dropped unlocked.)
+                drop(made);
+                return Queued::Sent {
+                    bytes: total as u64,
+                    again,
+                };
+            }
+            Err(want) => {
+                drop(sends);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        no_upload(shadow);
+                        return Queued::NoMemory;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `SIMONE_UPLOAD_BLOCKS=check`: a copy to read back from the card behind
+/// its last upload, and the whole object as that upload read it.
+pub(crate) struct UploadCheck {
+    pub(crate) copy: Arc<Shadow>,
+    /// The object's address, for the line.
+    pub(crate) start: u64,
+    pub(crate) expected: Vec<u8>,
+}
+
+/// `SIMONE_UPLOAD_BLOCKS=check`: the checks whose upload a submission has
+/// taken (no upload of their copy waits), for the caller to read the copies
+/// back, under the submission's lock, behind the copy queue. A check goes
+/// when a later upload of its copy is queued, so the bytes of a check are
+/// those of the copy's last upload. A copy the GPU may write by now is not
+/// checked.
+pub(crate) fn upload_checks() -> Vec<UploadCheck> {
+    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    if s.checks.is_empty() {
+        return Vec::new();
+    }
+    let Sends { sends, checks, .. } = &mut *s;
+    let (ready, wait): (Vec<_>, Vec<_>) = std::mem::take(checks)
+        .into_iter()
+        .partition(|c| !sends.iter().any(|send| Arc::ptr_eq(&send.copy, &c.copy)));
+    *checks = wait;
+    drop(s);
+    ready
+        .into_iter()
+        .filter(|c| !c.copy.blocks.gpu() && c.copy.uploaded.as_ref().is_some_and(|o| o.in_class()))
+        .collect()
 }
 
 /// The taken buffer at `start` (`crate::wcheap`) closed a write lock: the
@@ -3901,22 +4211,28 @@ pub(crate) enum Upload {
 
 /// An upload of title memory to a copy in the card's memory, waiting for
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
-/// from `offset` in `upload` to the start of `copy` ahead of the
-/// submission's lists.
+/// from `offset` in `upload` to `at` in `copy` ahead of the submission's
+/// lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
+    /// Where the bytes go in `copy`: its start, but for a run of a buffer
+    /// object's upload by block ([`blocks_upload`]).
+    pub(crate) at: u64,
     pub(crate) len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
+    /// A run of an upload by block after its first: in the piece of upload
+    /// memory of the run before it, which answers for the piece.
+    part: bool,
 }
 
 impl OwnedSend {
     /// Whether `upload` is a buffer of its own (retired by the caller).
     pub(crate) fn own_buffer(&self) -> bool {
-        self.arena.is_none()
+        self.arena.is_none() && !self.part
     }
 }
 
@@ -3924,10 +4240,14 @@ impl OwnedSend {
 struct Sends {
     sends: Vec<OwnedSend>,
     staging: crate::staging::Staging,
+    /// `SIMONE_UPLOAD_BLOCKS=check`: the copies to read back behind their
+    /// last upload ([`upload_checks`]).
+    checks: Vec<UploadCheck>,
 }
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
+    checks: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
@@ -4035,6 +4355,7 @@ fn owned_upload_held(
     why: Upload,
 ) {
     let len = shadow.len;
+    let _reading = crate::replaycost::reading(crate::replaycost::Who::Written);
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
@@ -4084,8 +4405,59 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    // (`SIMONE_REPLAY_COST`: the upload is counted, with the lock let go.)
+    let counted = crate::replaycost::on() && shadow.readback.is_none();
+    let again = counted
+        && sends
+            .sends
+            .iter()
+            .any(|send| Arc::ptr_eq(&send.copy, shadow));
+    // (`SIMONE_UPLOAD_BLOCKS=check`: an upload by block queued before this
+    // one is no longer the copy's last.)
+    if !sends.checks.is_empty() {
+        sends.checks.retain(|c| !Arc::ptr_eq(&c.copy, shadow));
+    }
+    sends.sends.push(OwnedSend {
+        copy: shadow.clone(),
+        upload,
+        offset,
+        at: 0,
+        len,
+        arena,
+        part: false,
+    });
     OWNED_WAITING.store(true, Ordering::Release);
+    if counted {
+        drop(sends);
+        upload_counted(shadow, again);
+    }
+}
+
+/// `SIMONE_REPLAY_COST`: an upload of the copy `shadow` was queued (`again`:
+/// the copy had one waiting). The count reads the buffer's bytes a second
+/// time, beside (the upload memory is write-combined), and holds them
+/// against the last upload of the same copy (`crate::replaycost::uploaded`).
+#[cold]
+fn upload_counted(shadow: &Arc<Shadow>, again: bool) {
+    thread_local! {
+        static BESIDE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    BESIDE.with(|beside| {
+        let mut beside = beside.borrow_mut();
+        beside.clear();
+        beside.resize(shadow.len as usize, 0);
+        let _reading = crate::replaycost::reading(crate::replaycost::Who::Tool);
+        if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+            beside.fill(0);
+        }
+        let kind = if shadow.uploaded.is_some() {
+            crate::replaycost::Written::Object
+        } else {
+            crate::replaycost::Written::Taken
+        };
+        // (By its number, not its address: `Shadow::id`.)
+        crate::replaycost::uploaded(kind, shadow.id, &beside, again);
+    });
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -4103,6 +4475,8 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     OWNED_WAITING.store(false, Ordering::Release);
     let sends = std::mem::take(&mut s.sends);
+    // (A run of an upload by block after its first is not one more upload.)
+    crate::replaycost::uploads_taken(sends.iter().filter(|send| !send.part).count());
     for send in &sends {
         s.staging.taken(send.arena, number);
     }
@@ -5319,5 +5693,156 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+#[cfg(test)]
+mod upload_watch_tests {
+    use super::*;
+    use crate::upblocks::{BLOCK, Plan, WatchMode, Why};
+    use crate::watch::once_tests::{ONE, Watched};
+    use windows::core::{GUID, HRESULT, IUnknown_Vtbl, Interface};
+
+    /// A host buffer in name only: it answers `IUnknown`'s three methods and
+    /// has no others, so nothing here may ask it anything but to be held and
+    /// let go. It is never freed.
+    fn no_buffer() -> ID3D12Resource {
+        use std::ffi::c_void;
+        unsafe extern "system" fn query(
+            _: *mut c_void,
+            _: *const GUID,
+            _: *mut *mut c_void,
+        ) -> HRESULT {
+            windows::Win32::Foundation::E_NOINTERFACE
+        }
+        unsafe extern "system" fn count(_: *mut c_void) -> u32 {
+            1
+        }
+        static METHODS: IUnknown_Vtbl = IUnknown_Vtbl {
+            QueryInterface: query,
+            AddRef: count,
+            Release: count,
+        };
+        static OBJECT: &IUnknown_Vtbl = &METHODS;
+        // SAFETY: a COM object's shape (its first field its method table),
+        // alive for the process and never written.
+        unsafe { ID3D12Resource::from_raw((&raw const OBJECT).cast_mut().cast()) }
+    }
+
+    /// The copy of a buffer object over `[start, start + len)`, as
+    /// [`Shadow::uploaded_copy`] makes it.
+    fn copy_of(start: usize, len: usize) -> (Arc<Shadow>, Arc<crate::bufobj::Object>) {
+        let heap = crate::bufobj::Heap::WcHeap;
+        let object = crate::bufobj::Object::new(start, len, 0, 0, heap, false, false);
+        let mut shadow = Shadow::new(
+            no_buffer(),
+            std::ptr::null_mut(),
+            0,
+            start as u64,
+            len as u64,
+        );
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.owned = true;
+        shadow.uploaded = Some(object.clone());
+        UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+        UPLOADED_LIVE[1].fetch_add((len as u64).next_multiple_of(1 << 16), Ordering::Relaxed);
+        (Arc::new(shadow), object)
+    }
+
+    /// Whether the kernel has a write of `[start, end)` to tell (asked with
+    /// no reset).
+    fn told(start: usize, end: usize) -> bool {
+        use windows_sys::Win32::System::Memory::GetWriteWatch;
+        let (mut found, mut count, mut unit) = ([0usize; 1], 1usize, 0u32);
+        // SAFETY: the answer buffer holds `count` entries.
+        let failed = unsafe {
+            GetWriteWatch(
+                0,
+                start as *const _,
+                end - start,
+                found.as_mut_ptr().cast(),
+                &mut count,
+                &mut unit,
+            )
+        };
+        assert_eq!(failed, 0, "not write-watched");
+        count != 0
+    }
+
+    /// The card's copy: what the uploads that wait carry goes to `card`, in
+    /// their order. How many bytes that were.
+    fn submit(copy: &Arc<Shadow>, memory: *const u8, card: &mut [u8]) -> usize {
+        let mut sent = 0;
+        for send in owned_sends(1) {
+            assert!(Arc::ptr_eq(&send.copy, copy));
+            let (at, len) = (send.at as usize, send.len as usize);
+            // SAFETY: a piece of the test's arena, written when it was queued.
+            let from = unsafe { memory.add(send.offset as usize) };
+            // SAFETY: as above, `len` bytes of it.
+            let bytes = unsafe { std::slice::from_raw_parts(from, len) };
+            card[at..at + len].copy_from_slice(bytes);
+            sent += len;
+        }
+        sent
+    }
+
+    /// The copy is named in a GPU write after an upload left blocks unread
+    /// and before it is queued: the whole object goes up, and every byte of
+    /// it is the title's, not what the thread had beside.
+    #[test]
+    fn an_upload_that_left_blocks_unread_reads_them_when_the_card_may_write() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let title = Watched::new(4);
+        let (start, end) = title.pages(0, 4);
+        let len = end - start;
+        // SAFETY: the test's own committed memory, freed after its last use.
+        let bytes = || unsafe { std::slice::from_raw_parts(start as *const u8, len) }.to_vec();
+        for at in 0..len {
+            // SAFETY: as above.
+            unsafe { ((start + at) as *mut u8).write((at / 7 % 200) as u8 + 7) };
+        }
+        let memory = OWNED_SENDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .staging
+            .test_arena(no_buffer());
+        let (copy, object) = copy_of(start, len);
+        let mut card = vec![0u8; len];
+
+        // The first compared upload is whole, the next one is one block.
+        blocks_upload(&copy, &object, WatchMode::On);
+        assert_eq!(submit(&copy, memory, &mut card), len);
+        assert!(card == bytes());
+        title.write(1);
+        blocks_upload(&copy, &object, WatchMode::On);
+        assert_eq!(submit(&copy, memory, &mut card), BLOCK);
+        assert!(card == bytes());
+
+        // On a thread with nothing of the object beside. It cannot queue
+        // while this one holds the queue, and it saw that the card does not
+        // write the copy before it asked the write watch.
+        title.write(2);
+        assert!(told(start, end));
+        std::thread::scope(|s| {
+            let queue = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            s.spawn(|| blocks_upload(&copy, &object, WatchMode::On));
+            let begun = std::time::Instant::now();
+            while told(start, end) {
+                assert!(begun.elapsed().as_secs() < 60, "the upload did not ask");
+                std::thread::yield_now();
+            }
+            copy.blocks.gpu_may_write();
+            drop(queue);
+        });
+        // What the card wrote itself: all of it must be overwritten.
+        card.fill(0xee);
+        assert_eq!(submit(&copy, memory, &mut card), len);
+        let wrong = card.iter().zip(bytes()).position(|(c, t)| *c != t);
+        assert_eq!(wrong, None, "a byte that was not read went up");
+
+        // The sums are dropped: they are not of a read that went up.
+        let mut beside = vec![0u8; len];
+        let read = copy.blocks.kept().read(&mut beside, None, |_, _| true);
+        assert_eq!(read.plan, Plan::Whole(Why::Build));
     }
 }

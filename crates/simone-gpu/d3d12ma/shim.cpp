@@ -26,6 +26,16 @@
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
 
+// Where a texture's piece lies, as plain private data beside the piece (`simone_d3d12ma_where`): the
+// heap it was cut from (the heap's address, a name for the heap while any piece of it is taken) and
+// the pool of that heap (0 to 2 as `Heaps::pools`, 3: a heap of this one texture).
+// {8A4D0F37-2B6E-4C19-9E52-71C3A8D5F0B6}
+static const GUID WHERE = { 0x8a4d0f37, 0x2b6e, 0x4c19, { 0x9e, 0x52, 0x71, 0xc3, 0xa8, 0xd5, 0xf0, 0xb6 } };
+struct Where {
+    UINT64 heap;
+    UINT32 pool;
+};
+
 struct Heaps {
     D3D12MA::Allocator* allocator;
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
@@ -35,6 +45,31 @@ struct Heaps {
 
 static D3D12_HEAP_FLAGS holds(int target) {
     return target ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+}
+
+// The residency priority (a `D3D12_RESIDENCY_PRIORITY`) of the heaps that hold targets: the pool of
+// targets and a target's heap of its own. 0: none is set, the heaps have the system's default, as
+// the other pools' heaps always have (`simone_gpu::residency`). Written once, before the device is
+// made, so before `simone_d3d12ma_create` and every reader.
+static int TARGETS_PRIORITY = 0;
+
+extern "C" void simone_d3d12ma_targets_priority(int priority) {
+    TARGETS_PRIORITY = priority;
+}
+
+// `heap`, a heap of one target, gets the targets' priority, where one is set and the host has the
+// call. (The pool's heaps get theirs from the allocator, `POOL_DESC::ResidencyPriority`.)
+static void prioritize(ID3D12Device* device, ID3D12Pageable* heap) {
+#ifdef __ID3D12Device1_INTERFACE_DEFINED__
+    if (!TARGETS_PRIORITY || !heap) return;
+    ID3D12Device1* device1 = nullptr;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device1)))) {
+        const D3D12_RESIDENCY_PRIORITY priority = (D3D12_RESIDENCY_PRIORITY)TARGETS_PRIORITY;
+        // (A hint: its result changes nothing here.)
+        device1->SetResidencyPriority(1, &heap, &priority);
+        device1->Release();
+    }
+#endif
 }
 
 // The allocator and its pools of heaps of `block` bytes.
@@ -53,6 +88,8 @@ extern "C" HRESULT simone_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* ada
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = block;
+        // (0, the default, sets none.)
+        if (i == 1) pool.ResidencyPriority = (D3D12_RESIDENCY_PRIORITY)TARGETS_PRIORITY;
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {
@@ -104,18 +141,21 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr;
     if (info->SizeInBytes > heaps->block) {
+        // (No heap is made for a texture that is placed in the heaps there are or not at all.)
+        if (grow == 2) return E_OUTOFMEMORY;
         D3D12MA::ALLOCATION_DESC own = {};
         own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
         own.ExtraHeapFlags = holds(target);
         own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
         hr = heaps->allocator->AllocateMemory(&own, info, &piece);
+        if (SUCCEEDED(hr) && target) prioritize(device, piece->GetHeap());
         *how = 2;
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[on_small ? 2 : target];
-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        in.Flags = grow == 1 ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
-        if (FAILED(hr) && !grow) {
+        if (FAILED(hr) && grow == 0) {
             in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = 1;
@@ -124,6 +164,10 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     if (FAILED(hr)) return hr;
     hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
     if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+    if (SUCCEEDED(hr)) {
+        const Where where = { (UINT64)(UINT_PTR)piece->GetHeap(), *how == 2 ? 3u : on_small ? 2u : (UINT32)target };
+        hr = (*texture)->SetPrivateData(WHERE, sizeof(where), &where);
+    }
     // The texture holds the piece now; where it does not, this gives the piece back.
     piece->Release();
     if (FAILED(hr) && *texture) {
@@ -134,8 +178,10 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 }
 
 // A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size. With
-// `grow` its pool may make a heap for it; without, it is placed in the heaps there are, and only
-// where none has room is a heap made all the same (`how` 1: the texture is needed). A texture
+// `grow` 1 its pool may make a heap for it; with 0, it is placed in the heaps there are, and only
+// where none has room is a heap made all the same (`how` 1: the texture is needed); with 2, it is
+// placed in the heaps there are or not at all (a texture that takes the place of another, moved to
+// empty a heap: a heap made for it would give nothing back). A texture
 // larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
 // 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
 // device said it places on 4 KiB and then does not is placed at the default alignment.
@@ -156,6 +202,9 @@ extern "C" HRESULT simone_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, co
             *saved = whole.SizeInBytes - info.SizeInBytes;
             return S_OK;
         }
+        // (One placed in the heaps there are or not at all stays in its pool: at the default
+        // alignment it would take more than the texture it takes the place of.)
+        if (grow == 2) return E_OUTOFMEMORY;
         desc.Alignment = 0;
     }
     *bytes = whole.SizeInBytes;
@@ -169,6 +218,27 @@ extern "C" void simone_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     heaps->allocator->GetBudget(&own, nullptr);
     *all = own.Stats.BlockBytes;
     *taken = own.Stats.AllocationBytes;
+}
+
+// Where `texture`'s piece lies (`Where`): its heap's name and pool. False for a texture that is not
+// one of `simone_d3d12ma_texture`'s.
+extern "C" BOOL simone_d3d12ma_where(ID3D12Resource* texture, UINT64* heap, UINT32* pool) {
+    Where where = {};
+    UINT size = sizeof(where);
+    if (FAILED(texture->GetPrivateData(WHERE, &size, &where)) || size != sizeof(where)) return FALSE;
+    *heap = where.heap;
+    *pool = where.pool;
+    return TRUE;
+}
+
+// One pool's heaps (`pool` 0 to 2 as `Heaps::pools`): their count, their bytes, and those of them in
+// pieces taken (a pass over the pool's heaps, for a line said once a minute).
+extern "C" void simone_d3d12ma_pool(Heaps* heaps, UINT32 pool, UINT64* count, UINT64* bytes, UINT64* taken) {
+    D3D12MA::Statistics s = {};
+    if (pool < 3) heaps->pools[pool]->GetStatistics(&s);
+    *count = s.BlockCount;
+    *bytes = s.BlockBytes;
+    *taken = s.AllocationBytes;
 }
 
 // The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What

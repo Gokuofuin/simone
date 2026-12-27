@@ -465,6 +465,16 @@ fn dumped(window: u64) -> bool {
     })
 }
 
+/// `SIMONE_DUMP_SOURCES`: a dumped frame also saves the textures of the
+/// host's own writing (targets, unordered access) that its shaders only
+/// read: what a pass that runs in a pause finds in a texture no pass of
+/// that frame wrote.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn sources() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SIMONE_DUMP_SOURCES").is_some())
+}
+
 #[cfg(feature = "diagnostics")]
 /// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
@@ -488,10 +498,15 @@ pub(crate) fn dump_targets(frame: u64) {
         let texture = &copy.texture;
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
-        if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        if d.SampleDesc.Count > 1 {
             continue;
         }
-        dump_one(host, copy, frame, i, *resource as crate::object::This, &d);
+        let this = *resource as crate::object::This;
+        match d.Dimension {
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D => dump_one(host, copy, frame, i, this, &d),
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D => dump_volume(host, copy, frame, i, this, &d),
+            _ => {}
+        }
     }
     #[cfg(feature = "diagnostics")]
     dump_cells(frame);
@@ -1141,6 +1156,12 @@ fn dump_one(
     resource: crate::object::This,
     d: &D3D12_RESOURCE_DESC,
 ) {
+    // The other levels of a colour texture (a blur chain lives in them).
+    if d.MipLevels > 1 && d.DepthOrArraySize == 1 && !matches!(d.Format.0, 19..=22 | 44..=47) {
+        for mip in 1..u32::from(d.MipLevels).min(12) {
+            dump_level(host, copy, frame, i, resource, d, mip);
+        }
+    }
     let Ok(list) = host.new_list() else { return };
     let texture = &copy.texture;
     // Every submission has run: the texture is in the layouts they left,
@@ -1197,6 +1218,17 @@ fn dump_one(
             };
             tracing::debug!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "capture: a 24-bit depth plane's values (value, texels)");
         }
+        tracing::debug!(
+            frame,
+            i,
+            ?resource,
+            width = d.Width,
+            height = d.Height,
+            format = d.Format.0,
+            mips = d.MipLevels,
+            flags = d.Flags.0,
+            "capture: a target follows"
+        );
         if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
             let name = format!(
                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
@@ -1205,6 +1237,122 @@ fn dump_one(
             save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
         } else {
             tracing::debug!(format = f.Format.0, ?resource, "capture: a target not dumped, for its format");
+        }
+        buffer.Unmap(0, None);
+    }
+}
+
+/// Level `mip` of a one-slice colour texture, saved as [`dump_one`] saves
+/// the first (`-m<mip>` behind the name).
+#[cfg(feature = "diagnostics")]
+fn dump_level(
+    host: &crate::host::Host,
+    copy: &crate::resource::HostTexture,
+    frame: u64,
+    i: usize,
+    resource: crate::object::This,
+    d: &D3D12_RESOURCE_DESC,
+    mip: u32,
+) {
+    let Ok(list) = host.new_list() else { return };
+    let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+    crate::barriers::record_textures(&list.list, &there);
+    let read = read_back_of(&host.device, &list.list, &copy.texture, mip);
+    crate::barriers::record_textures(&list.list, &back);
+    list.close();
+    host.execute(&[&list]);
+    let Some((buffer, footprint)) = read else { return };
+    let f = footprint.Footprint;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy finished; the mapping spans the footprint's rows.
+    unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            return;
+        }
+        let pitch = f.RowPitch as usize;
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+        let (w, h) = (f.Width as usize, f.Height as usize);
+        tracing::debug!(frame, i, ?resource, mip, w, h, "capture: a target's level follows");
+        if let Some(rgba) = to_rgba(f.Format.0 as u32, w, h, pitch, rows) {
+            let name = format!(
+                "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}-m{mip}",
+                d.Width, d.Height, d.Format.0
+            );
+            save_as(&name, f.Width, f.Height, w * 4, false, &rgba);
+        }
+        buffer.Unmap(0, None);
+    }
+}
+
+/// The first level of a volume texture (a colour table): its values as
+/// [`dump_one`] logs them, the slices one below the other, and its bytes
+/// as `frame-<n>-<i>-<resource>-<w>x<h>x<d>-f<format>.bin` (the rows with
+/// no padding, slice by slice: a picture at half size shows no table).
+#[cfg(feature = "diagnostics")]
+fn dump_volume(
+    host: &crate::host::Host,
+    copy: &crate::resource::HostTexture,
+    frame: u64,
+    i: usize,
+    resource: crate::object::This,
+    d: &D3D12_RESOURCE_DESC,
+) {
+    let Ok(list) = host.new_list() else { return };
+    let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+    crate::barriers::record_textures(&list.list, &there);
+    let read = read_back_of(&host.device, &list.list, &copy.texture, 0);
+    crate::barriers::record_textures(&list.list, &back);
+    list.close();
+    host.execute(&[&list]);
+    let Some((buffer, footprint)) = read else { return };
+    let f = footprint.Footprint;
+    let (w, h, depth) = (f.Width as usize, f.Height as usize, f.Depth as usize);
+    let pitch = f.RowPitch as usize;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy finished; the mapping spans the footprint's rows of
+    // every slice.
+    unsafe {
+        if w == 0 || h == 0 || depth == 0 || buffer.Map(0, None, Some(&mut data)).is_err() {
+            return;
+        }
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h * depth);
+        tracing::debug!(
+            frame,
+            i,
+            ?resource,
+            width = d.Width,
+            height = d.Height,
+            depth,
+            format = d.Format.0,
+            flags = d.Flags.0,
+            "capture: a volume follows"
+        );
+        // (The values line; the picture is not kept.)
+        let _ = to_rgba(f.Format.0 as u32, w, h * depth, pitch, rows);
+        let texel = match f.Format.0 {
+            1..=2 => Some(16),
+            9..=22 => Some(8),
+            23..=43 | 87..=93 => Some(4),
+            48..=59 => Some(2),
+            60..=65 => Some(1),
+            _ => None,
+        };
+        if let (Some(folder), Some(texel)) = (folder(), texel) {
+            let mut packed = Vec::with_capacity(w * texel * h * depth);
+            for row in 0..h * depth {
+                packed.extend_from_slice(&rows[row * pitch..][..w * texel]);
+            }
+            let name = format!(
+                "frame-{frame}-{i:02}-{resource:?}-{w}x{h}x{depth}-f{}-t{texel}.bin",
+                d.Format.0
+            );
+            let path = folder.join(name);
+            let saved = simone_core::policy::ensure_outside_repo(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|()| std::fs::write(&path, packed).map_err(|e| e.to_string()));
+            if let Err(error) = saved {
+                tracing::warn!(%error, path = %path.display(), "capture: volume not saved");
+            }
         }
         buffer.Unmap(0, None);
     }
@@ -1378,7 +1526,18 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
         values.iter().filter(|v| v.iter().any(of)).count() as f32 * 100.0 / values.len().max(1) as f32
     };
     let (nan_percent, infinite_percent) = (share(|c| c.is_nan()), share(|c| c.is_infinite()));
-    tracing::debug!(format, low, high, nonzero_percent, nan_percent, infinite_percent, "capture: a target's values");
+    // The mean of each channel over the texels with numbers: a cast of
+    // colour shows in it where the picture is scaled.
+    let mut mean = [0f64; 3];
+    let mut numbers = 0u64;
+    for v in values.iter().filter(|v| v.iter().all(|c| c.is_finite())) {
+        for (m, c) in mean.iter_mut().zip(v) {
+            *m += f64::from(*c);
+        }
+        numbers += 1;
+    }
+    let mean = mean.map(|m| (m / numbers.max(1) as f64) as f32);
+    tracing::debug!(format, low, high, ?mean, nonzero_percent, nan_percent, infinite_percent, "capture: a target's values");
     // Small float colour targets (the 1x1 luminance and exposure targets):
     // every texel's four channels as numbers. The picture has no alpha and
     // eight bits a channel.

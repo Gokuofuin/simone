@@ -47,7 +47,7 @@ The licence is GPL-3.0-or-later (`LICENSE`). Keep `LICENSE` and `NOTICE.md` unch
 | `tools/audio-tests` | Native tests of the real HLE audio module and its XMA decoder. |
 | `shaders/replace` | Hand-written replacement shaders, one set of files for each shader hash. |
 | `locales/*.json` | Translated text. If you add a key to `en.json`, add it to every locale file. |
-| `docs/` | Player and tester documents. `docs/environment-variables.md` lists every `SIMONE_*` switch. |
+| `docs/` | Player and tester documents. `docs/environment-variables.md` lists every `SIMONE_*` switch. `docs/Development_Guide.md` records each trial for speed, memory, sound and pictures, with its result. |
 | `CHANGELOG.md` | Keep a Changelog format, newest entry at the top. |
 
 The release package (`launcher.cmd`, `options.ini`, the `bin\` and `data\` folders) is not in this repository. A release copies `target\release\simone.exe` into the `bin\` folder of the package.
@@ -74,6 +74,7 @@ Rules for the checks:
 - Workspace lints deny `unsafe_op_in_unsafe_fn` and `unused_must_use`. Clippy `all` is a warning. Do not add a new clippy warning.
 - `rustfmt.toml` sets `max_width = 100`. Remember rule 3 before you run `cargo fmt` on the shader files.
 - If you add or change a `SIMONE_*` switch or an `options.ini` key, update `docs/environment-variables.md` and the changelog in the same change.
+- Read `docs/Development_Guide.md` before you plan or start a change to speed, memory, sound or pictures. Add or update the row of your trial in that guide before you end the task, also when the trial failed or was skipped.
 
 ## 6. Files and folders
 

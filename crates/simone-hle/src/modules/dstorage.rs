@@ -666,6 +666,7 @@ fn depth_now() -> (usize, usize) {
 /// A worker: runs the next read of the most deserving queue. A `helper`
 /// ([`catchup`]) only while the others need it.
 fn work(scheduler: &'static Scheduler, helper: bool) {
+    simone_gpu::threadgroups::enter(simone_gpu::threadgroups::Group::Storage);
     let mut lanes = scheduler.lock();
     loop {
         let job = if helper {

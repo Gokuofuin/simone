@@ -69,6 +69,11 @@ pub(crate) struct Pending {
     /// The worker making it at the lowest priority, its index + 1 (the
     /// rest after a `drawn` hold); 0 otherwise ([`raise_maker`]).
     maker: AtomicUsize,
+    /// Whether what a draw or dispatch with it writes is lost for good when
+    /// it is dropped ([`Pending::lasting`]), worked out at the first ask.
+    lasting: OnceLock<bool>,
+    /// The wait budget dropped a draw with it ([`note_budget_drop`]).
+    budget_dropped: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -93,6 +98,8 @@ impl Pending {
             base: None,
             first: AtomicBool::new(false),
             maker: AtomicUsize::new(0),
+            lasting: OnceLock::new(),
+            budget_dropped: AtomicBool::new(false),
         }
     }
 
@@ -113,6 +120,8 @@ impl Pending {
             base: Some(base.clone()),
             first: AtomicBool::new(false),
             maker: AtomicUsize::new(0),
+            lasting: OnceLock::new(),
+            budget_dropped: AtomicBool::new(false),
         }
     }
 
@@ -225,6 +234,14 @@ impl Pending {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
+    /// Its host pipeline, if it is a graphics pipeline that has one.
+    fn graphics_made(&self) -> Option<&HostPipeline> {
+        if self.computes() {
+            return None;
+        }
+        self.made.get()?.as_ref()
+    }
+
     /// Whether a `drawn` hold makes it before the title gets its input
     /// ([`hold_drawn`]): a graphics pipeline draws of earlier runs asked
     /// for, a compute pipeline dispatches of earlier runs asked for, and
@@ -244,16 +261,25 @@ impl Pending {
 
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
-    /// results are read by later passes and frames, and the title's
-    /// decoration bake draws its characters' skin once, while it loads.
+    /// results are read by later passes and frames, and the title draws its
+    /// characters' decorations (tattoos and the like) into their skin
+    /// textures once, when the character or the decoration changes
+    /// ([`draws_once`]). The quad mask variant ([`Pending::quad_of`]) has
+    /// its pipeline's shaders, and so its answer.
+    ///
+    /// Worked out at the first ask (a draw or dispatch with it not made
+    /// yet) and kept: the title's names are read from the containers.
     fn lasting(&self) -> bool {
-        self.computes()
-            || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+        *self.lasting.get_or_init(|| {
+            self.computes()
+                || self
+                    .shaders
+                    .iter()
+                    .any(|s| draws_once(s.stage, &s.hash, &s.container))
+        })
     }
 
-    /// Its shaders with the title's names for them, from their containers
-    /// (diagnostics).
-    #[cfg(feature = "diagnostics")]
+    /// Its shaders with the title's names for them, from their containers.
     fn named(&self) -> String {
         let named: Vec<String> = self
             .shaders
@@ -276,10 +302,35 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
     key.finalize().to_hex()[..32].to_owned()
 }
 
+/// What the title's names of the pixel programs of its decoration passes
+/// begin with: `PS_BakeDecorations_<bits>_<hash>_Wrapped` draws a
+/// character's decorations (tattoos and the like) into a corner of its
+/// 2048x2048 skin targets, `PS_DecorationBlend_<bits>_<hash>_Wrapped` blends
+/// them in. The title has hundreds of permutations of them, and draws each
+/// once when a character or a decoration changes, never again in a later
+/// frame.
+const DECORATION_PASSES: [&str; 2] = ["PS_BakeDecorations", "PS_DecorationBlend"];
+
+/// Whether the title's `name` of a pixel program is one of its decoration
+/// passes ([`DECORATION_PASSES`]).
+fn decoration_pass(name: &str) -> bool {
+    DECORATION_PASSES.iter().any(|pass| name.starts_with(pass))
+}
+
+/// Whether the title draws with the shader of `stage`, `hash` and
+/// `container` once and not again in a later frame, so that a draw dropped
+/// is lost for good ([`Pending::lasting`]): a pixel program of its decoration
+/// passes, known by the title's name for it ([`entry_name`]), or one of the
+/// listed programs with no name to tell them by
+/// (`crate::draw::ONCE_PIXEL_SHADERS`).
+pub(super) fn draws_once(stage: &str, hash: &str, container: &[u8]) -> bool {
+    crate::draw::ONCE_PIXEL_SHADERS.contains(&hash)
+        || (stage == "pixel" && entry_name(container).is_some_and(decoration_pass))
+}
+
 /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
-/// container holds it (diagnostics).
-#[cfg(feature = "diagnostics")]
-fn entry_name(container: &[u8]) -> Option<&str> {
+/// container holds it.
+pub(super) fn entry_name(container: &[u8]) -> Option<&str> {
     const END: &[u8] = b"_Wrapped";
     let end = container.windows(END.len()).position(|w| w == END)? + END.len();
     let start = container[..end]
@@ -344,6 +395,13 @@ static RELEASED: AtomicU64 = AtomicU64::new(0);
 /// Of [`KEPT_FOR_DRAWS`]: kept from their making on because a draw of an
 /// earlier run asked for them ([`drawn_before`]).
 static KEPT_DRAWN: AtomicU64 = AtomicU64::new(0);
+
+/// The title's host pipelines kept, which live to the end of the run: graphics
+/// ([`KEPT_FOR_DRAWS`]), of them the ones kept by the list of earlier runs' draws
+/// ([`KEPT_DRAWN`]), and compute ([`KEPT_COMPUTE`]). For `crate::drivermem`'s minute line.
+pub(super) fn kept() -> [u64; 3] {
+    [&KEPT_FOR_DRAWS, &KEPT_DRAWN, &KEPT_COMPUTE].map(|kept| kept.load(Ordering::Relaxed))
+}
 
 /// `SIMONE_KEEP_DRAWN` (default on; `0` or `off` turns it off): the graphics
 /// pipelines draws ask for are listed on disk (`super::created::note_drawn`),
@@ -578,6 +636,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 super::created::note_drawn(&p.key);
             }
         }
+        // For the minute's count of the pipelines in use, and for what may be let go
+        // (`super::release`): once for each pipeline, at its first ask.
+        if p.computes() {
+            COMPUTE_ASKED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            ASKED_GRAPHICS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(p.clone());
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -586,6 +654,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
+            if p.made.get().is_none() {
+                note_budget_drop(p, frame, budget);
+            }
         } else if waits_for_all() {
             wait_for(p, frame);
         } else {
@@ -595,7 +666,159 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    p.made.get()?.as_ref()
+    let host = p.made.get()?.as_ref()?;
+    // A host object that can be let go (`SIMONE_PIPELINE_RELEASE`, a graphics pipeline): the
+    // ask is noted, and an object that was let go is made again before the draw binds it
+    // (`super::release`).
+    if host.pso.may_go() && !asked_now(p, host, frame) {
+        return None;
+    }
+    Some(host)
+}
+
+/// The graphics pipelines a draw asked for in this run, in the order of their first asks
+/// ([`ready`]); never shortened. `super::release` counts over them once a minute and lets go
+/// of the host objects of the ones no draw asked for in a long time.
+static ASKED_GRAPHICS: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
+
+/// The graphics pipelines draws asked for after the first `known` of them. The lock is held
+/// for the copy of the new ones alone (a few a minute once the world runs), not for the count.
+pub(super) fn asked_since(known: usize) -> Vec<Arc<Pending>> {
+    let asked = ASKED_GRAPHICS.lock().unwrap_or_else(|e| e.into_inner());
+    asked.get(known..).map_or_else(Vec::new, <[_]>::to_vec)
+}
+
+/// The compute pipelines dispatches asked for in this run, counted at their first ask
+/// ([`ready`]). They take the driver's space as the graphics ones do and are never let go.
+static COMPUTE_ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// [`COMPUTE_ASKED`], for `super::release`'s minute line.
+pub(super) fn compute_asked() -> u64 {
+    COMPUTE_ASKED.load(Ordering::Relaxed)
+}
+
+/// Notes an ask for `host`, the host pipeline of `p`, in this second of the world, and makes
+/// its host object again from its blob if it was let go (`super::release`): on this thread,
+/// as a graphics pipeline released after its warm-up is made at its first draw ([`claim`]).
+/// Whether the pipeline can be bound: not if the host did not make it again
+/// (the draw is left out, and an ask of the next second tries again).
+fn asked_now(p: &Pending, host: &HostPipeline, frame: u64) -> bool {
+    use super::release::{self, Back};
+    if host.pso.asked(release::world_now()) == release::HERE {
+        return true;
+    }
+    let _zone = simone_tracy::zone!("pipeline: host object made again");
+    let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
+    let started = Instant::now();
+    let again = || {
+        let again = match &p.base {
+            None => HostPipeline::new(&p.shaders, p.graphics.as_deref(), false),
+            Some(base) => HostPipeline::new(&p.shaders, base.graphics.as_deref(), true),
+        }?;
+        // Only the host's object of the new one is taken; the rest of it is what `host` has,
+        // and the draws go by `host`. So the new one has to be the same kind of pipeline:
+        // one the host made without the rectangles' geometry stage this time (it refused
+        // the stage) would be drawn with as if it had it.
+        let kind = |p: &HostPipeline| (p.mesh, p.rects, p.quad_stage);
+        if kind(&again) != kind(host) {
+            return None;
+        }
+        again.pso.into_object()
+    };
+    let (now, try_s) = (release::world_now(), release::seconds());
+    // What the blobs' code measures from here is this creation's.
+    super::blobs::take_took();
+    let back = host.pso.come_back(now, try_s, again);
+    release::came_back(back, started.elapsed(), super::blobs::take_took(), &p.key);
+    matches!(back, Back::WasThere | Back::Made)
+}
+
+/// The minute's count over `asked`, the graphics pipelines draws asked for
+/// ([`asked_since`]), in world second `now`; and, with `releasing` (the switch of
+/// `super::release` is on), the ones whose host object may be let go at all, for its rule to
+/// choose from (`super::release::choose`), by a look without their locks. Never one whose
+/// draw would be lost for good if it were not there in time ([`Pending::lasting`]). On the
+/// thread of `super::release`; no lock is held.
+pub(super) fn in_use(
+    asked: &[Arc<Pending>],
+    now: u32,
+    releasing: bool,
+) -> (
+    super::release::InUse,
+    Vec<super::release::Candidate<Arc<Pending>>>,
+) {
+    let mut in_use = super::release::InUse::default();
+    let mut could = Vec::new();
+    for p in asked {
+        let Some(host) = p.graphics_made() else {
+            continue;
+        };
+        let seen = host.pso.look();
+        in_use.note(now, &seen);
+        if releasing
+            && seen.here
+            && host.pso.may_go()
+            && let Some(asked) = seen.asked
+            && !p.lasting()
+        {
+            could.push(super::release::Candidate {
+                asked,
+                back: seen.back,
+                of: p.clone(),
+            });
+        }
+    }
+    (in_use, could)
+}
+
+/// Lets the host object of `p` go if `still` says so of what its slot says now (the world
+/// seconds of its last ask and of its coming back, `super::release::still`); whether it
+/// went. Never a compute pipeline's, and never one whose draw would be lost for good if it
+/// were not there in time ([`Pending::lasting`]).
+pub(super) fn let_go(p: &Pending, still: impl FnOnce(Option<u32>, Option<u32>) -> bool) -> bool {
+    let Some(host) = p.graphics_made() else {
+        return false;
+    };
+    if p.lasting() {
+        return false;
+    }
+    // Dropped here, outside the slot's lock: the slot's reference. A list that set the
+    // pipeline has its own until it is cleared.
+    host.pso.let_go(still).is_some()
+}
+
+/// Pipelines the wait budget dropped a draw of ([`note_budget_drop`]).
+static BUDGET_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The wait budget (`SIMONE_PIPELINE_WAIT_MS`) ended with `p` not made: the
+/// draw with it is dropped. Said in the log at the first drop of each
+/// pipeline, with the title's names of its shaders, for the first 32
+/// pipelines and then at each power of two ([`budget_drop_said`]): which
+/// draws a run lost, in a release build too. A later drop with the same
+/// pipeline costs one load.
+fn note_budget_drop(p: &Pending, frame: u64, budget: Duration) {
+    if p.budget_dropped.load(Ordering::Relaxed) || p.budget_dropped.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let nth = BUDGET_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+    if budget_drop_said(nth) {
+        tracing::info!(
+            nth,
+            frame,
+            budget_ms = budget.as_millis() as u64,
+            pipeline = %p.key,
+            quad_mask_variant = p.base.is_some(),
+            shaders = %p.named(),
+            "pipeline: a draw dropped, its pipeline was not made within the wait budget (SIMONE_PIPELINE_WAIT_MS; \
+             the first drop with this pipeline, said for the first 32 pipelines and then at each power of two)"
+        );
+    }
+}
+
+/// Whether the first drop of the `nth` pipeline the wait budget dropped a
+/// draw of is said in the log ([`note_budget_drop`]).
+fn budget_drop_said(nth: u64) -> bool {
+    nth <= 32 || nth.is_power_of_two()
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -1104,7 +1327,7 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
+pub(super) fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
@@ -1680,6 +1903,7 @@ fn workers() -> bool {
                         GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority,
                         THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_SET_LIMITED_INFORMATION,
                     };
+                    crate::threadgroups::enter(crate::threadgroups::Group::Compile);
                     // Below the title's own threads (loading, recording).
                     // SAFETY: a plain call on our own thread.
                     unsafe {
@@ -1995,6 +2219,143 @@ mod tests {
             quad: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
+    }
+
+    /// A pipeline of one shader of `stage` with `hash`, whose container
+    /// holds the title's `name` for it between other bytes (or no name).
+    fn pending_named(stage: &'static str, hash: &str, name: Option<&str>) -> Arc<Pending> {
+        let mut container = b"DXBC\x00\x01\x02\x03not a name".to_vec();
+        if let Some(name) = name {
+            container.extend_from_slice(b"\x00\x00");
+            container.extend_from_slice(name.as_bytes());
+            container.extend_from_slice(b"\x00\x07 what follows");
+        }
+        let shader = Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            container,
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+        });
+        Arc::new(Pending::new(vec![shader], None))
+    }
+
+    #[test]
+    fn the_titles_name_of_a_shader_is_read_from_its_container() {
+        let name = "PS_BakeDecorations_0101_583f45fe_Wrapped";
+        assert_eq!(
+            entry_name(&pending_named("pixel", "a", Some(name)).shaders[0].container),
+            Some(name)
+        );
+        assert_eq!(
+            entry_name(&pending_named("pixel", "a", None).shaders[0].container),
+            None
+        );
+        assert_eq!(entry_name(b""), None);
+        assert_eq!(entry_name(b"PS_Thing_Wrapped"), Some("PS_Thing_Wrapped"));
+    }
+
+    #[test]
+    fn decoration_passes_are_lasting_by_the_titles_name() {
+        // A hash the list does not have: the rule by hash alone (before)
+        // held none of these, and the wait budget dropped their one draw.
+        let hash = "0123456789abcdef";
+        assert!(!crate::draw::ONCE_PIXEL_SHADERS.contains(&hash));
+        for name in [
+            "PS_BakeDecorations_0101_583f45fe_Wrapped",
+            "PS_BakeDecorations_0000_b1e4d949_Wrapped",
+            "PS_BakeDecorations_0656b4af_Wrapped",
+            "PS_DecorationBlend_1100_ff00f5de_Wrapped",
+            "PS_DecorationBlend_0010_ff00f5de_Wrapped",
+        ] {
+            let p = pending_named("pixel", hash, Some(name));
+            assert!(p.lasting(), "{name}");
+            // The answer is kept, and the quad mask variant has it too.
+            assert_eq!(p.lasting.get(), Some(&true), "{name}");
+            assert!(
+                Pending::quad_of(&p).lasting(),
+                "{name}: its quad mask variant"
+            );
+        }
+        // Any other pixel program is dropped for a frame and drawn in the next.
+        for name in [
+            "PS_GBufferOpaque_0010_5a5a5a5a_Wrapped",
+            "PS_Decoration_0010_5a5a5a5a_Wrapped",
+            "PS_XBakeDecorations_0101_583f45fe_Wrapped",
+            "XPS_DecorationBlend_1100_ff00f5de_Wrapped",
+        ] {
+            let p = pending_named("pixel", hash, Some(name));
+            assert!(!p.lasting(), "{name}");
+            assert!(
+                !Pending::quad_of(&p).lasting(),
+                "{name}: its quad mask variant"
+            );
+        }
+        // A container without a name; and the name counts in a pixel stage only.
+        assert!(!pending_named("pixel", hash, None).lasting());
+        assert!(
+            !pending_named(
+                "vertex",
+                hash,
+                Some("MSNC_VS_BakeDecorations_0000_b1e4d949_Wrapped")
+            )
+            .lasting()
+        );
+        assert!(
+            !pending_named(
+                "vertex",
+                hash,
+                Some("PS_BakeDecorations_0000_b1e4d949_Wrapped")
+            )
+            .lasting()
+        );
+    }
+
+    #[test]
+    fn listed_programs_and_compute_pipelines_stay_lasting() {
+        // The lighting lookup tables: by hash, their containers tell nothing.
+        for hash in crate::draw::ONCE_PIXEL_SHADERS {
+            assert!(pending_named("pixel", hash, None).lasting(), "{hash}");
+            assert!(
+                pending_named("pixel", hash, Some("PS_Anything_0000_00000000_Wrapped")).lasting(),
+                "{hash}"
+            );
+        }
+        assert!(
+            pending_named(
+                "compute",
+                "0123456789abcdef",
+                Some("CS_DecorationCopy_00000000_Wrapped")
+            )
+            .lasting()
+        );
+        assert!(pending_named("compute", "0123456789abcdef", None).lasting());
+    }
+
+    #[test]
+    fn a_budget_drop_is_said_once_for_a_pipeline_and_for_few_pipelines() {
+        assert!((1..=32).all(budget_drop_said));
+        assert!(!budget_drop_said(33) && !budget_drop_said(63));
+        assert!(budget_drop_said(64) && !budget_drop_said(65) && budget_drop_said(1 << 20));
+        assert_eq!(
+            (1..=100_000u64).filter(|&n| budget_drop_said(n)).count(),
+            32 + 11
+        );
+        // (Only this test counts drops.)
+        let [a, b] = [
+            pending_named("pixel", "a", Some("PS_A_00000000_Wrapped")),
+            pending_named("pixel", "b", None),
+        ];
+        let before = BUDGET_DROPPED.load(Ordering::Relaxed);
+        for _ in 0..3 {
+            note_budget_drop(&a, 7, Duration::from_millis(8));
+        }
+        assert_eq!(BUDGET_DROPPED.load(Ordering::Relaxed), before + 1);
+        note_budget_drop(&b, 8, Duration::from_millis(8));
+        note_budget_drop(&a, 8, Duration::from_millis(8));
+        assert_eq!(BUDGET_DROPPED.load(Ordering::Relaxed), before + 2);
+        assert_eq!(a.named(), "pixel a PS_A_00000000_Wrapped");
+        assert_eq!(b.named(), "pixel b ?");
     }
 
     fn drained(queue: &mut Queue, rest: bool) -> Vec<(String, bool)> {

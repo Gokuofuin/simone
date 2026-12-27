@@ -327,7 +327,8 @@ pub(super) struct Recording {
     /// without a lock by every call that asks for the list's host list
     /// ([`settle`]): 0 is the common answer.
     state: AtomicU32,
-    stream: Mutex<Stream>,
+    /// The stream and the state of its cuts ([`Noted`]).
+    noted: Mutex<Noted>,
     /// Some calls were made before the close, in the middle of the
     /// recording ([`settle`] with calls waiting): the list's draw state is
     /// then not the one the list started from, and its stream does not show
@@ -337,8 +338,23 @@ pub(super) struct Recording {
     /// Chunks of the list are in flight while the title still records it
     /// ([`Mode::Stream`]): the list takes calls although it has a flight.
     open: std::sync::atomic::AtomicBool,
-    /// What the cuts made while recording need ([`Flow`]).
-    flow: Mutex<Flow>,
+    /// Taken for each noted call with `SIMONE_OPT_NOTE_LOCK=0`: the second
+    /// lock of the old path, for a measurement. It guards nothing.
+    second: Mutex<()>,
+}
+
+/// What a list has noted, and what the cuts made while it records need
+/// ([`Flow`]). One lock for both, so that a noted call takes it once.
+#[derive(Default)]
+struct Noted {
+    stream: Stream,
+    flow: Flow,
+}
+
+impl Recording {
+    fn noted(&self) -> std::sync::MutexGuard<'_, Noted> {
+        self.noted.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// The cuts of a list that is recorded and cut at once ([`Mode::Stream`]).
@@ -382,8 +398,15 @@ impl Flow {
             return None;
         }
         let mut next = spare_stream();
-        let prefix = carry.prefix(&mut next, true);
-        next.cmds.extend(prefix);
+        if crate::perf_flags::carry_kept() {
+            // Straight into the stream's room, with no vector in between.
+            let mut cmds = std::mem::take(&mut next.cmds);
+            carry.prefix_into(&mut next, true, &mut cmds);
+            next.cmds = cmds;
+        } else {
+            let prefix = carry.prefix(&mut next, true);
+            next.cmds.extend(prefix);
+        }
         // (The prefix names the scope and the phase.)
         (next.scope, next.phase) = (stream.scope, stream.phase);
         self.prefix_len = next.cmds.len();
@@ -392,9 +415,17 @@ impl Flow {
         Some(std::mem::replace(stream, next))
     }
 
-    /// The recording is over or its streaming ends: nothing is kept.
+    /// The recording is over or its streaming ends: nothing is kept, but for
+    /// the room of the carry (`SIMONE_CARRY_KEPT`).
     fn reset(&mut self) {
-        *self = Flow::default();
+        let mut carry = self.carry.take().filter(|_| crate::perf_flags::carry_kept());
+        if let Some(carry) = &mut carry {
+            carry.clear();
+        }
+        *self = Flow {
+            carry,
+            ..Flow::default()
+        };
     }
 }
 
@@ -471,6 +502,8 @@ const NONE: u64 = u64::MAX;
 /// A group of barrier groups whose kind the host does not read: its records
 /// are not followed, only counted (a place that is not null).
 const UNREAD_RECORDS: u64 = u64::MAX;
+/// The most groups of a barrier call that its replay rebuilds on the stack.
+const GROUPS_ON_STACK: usize = 8;
 
 impl Stream {
     /// Copies `items` into the arena; the word it starts at. `T` is plain
@@ -851,17 +884,17 @@ impl Cap<'_> {
     /// the stream.
     fn push(self, make: impl FnOnce(&mut Stream) -> Cmd) {
         let rec = &self.list.rec;
-        let mut stream = rec.stream.lock().unwrap_or_else(|e| e.into_inner());
-        let before = stream.cmds.len();
+        let mut noted = rec.noted();
+        let before = noted.stream.cmds.len();
         if crate::cardzones::scoping() {
-            stream.note_places();
+            noted.stream.note_places();
         }
-        let cmd = make(&mut stream);
-        stream.cmds.push(cmd);
+        let cmd = make(&mut noted.stream);
+        noted.stream.cmds.push(cmd);
         if streaming() && !rec.inline.load(Relaxed) {
-            stream_note(self.list, &mut stream, before);
+            stream_note(self.list, &mut noted, before);
         }
-        drop(stream);
+        drop(noted);
         if rec.state.load(Relaxed) & WAITING == 0 {
             rec.state.fetch_or(WAITING, Release);
         }
@@ -892,6 +925,7 @@ pub(super) fn in_part<R>(
     let host = super::fresh_list()?;
     crate::cardzones::own(&host, crate::cardzones::START);
     let made = record(&host);
+    host.note_effect();
     host.close();
     let carried = Carried(host);
     HOOKS.fetch_add(1, Relaxed);
@@ -906,12 +940,21 @@ pub(super) fn in_part<R>(
 
 /// The commands of `stream` from `before` on were noted on `list`, which is
 /// cut as it is recorded ([`Mode::Stream`]): a full chunk goes to the pool.
-fn stream_note(list: &List, stream: &mut Stream, before: usize) {
+fn stream_note(list: &List, noted: &mut Noted, before: usize) {
     let rec = &list.rec;
-    let mut flow = rec.flow.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(sealed) = flow.observe(stream, before, chunk_size()) else {
+    let _second = (!crate::perf_flags::opt_note_lock())
+        .then(|| rec.second.lock().unwrap_or_else(|e| e.into_inner()));
+    let Noted { stream, flow } = noted;
+    // The probe's arm of list cuts (`crate::order`, `SIMONE_SYNC_PROBE`):
+    // the stream of its draw phase is cut after fewer draws.
+    let probed = crate::order::probe_chunk(crate::cardzones::scope());
+    let probed = probed.filter(|&cut| cut < chunk_size());
+    let Some(sealed) = flow.observe(stream, before, probed.unwrap_or_else(chunk_size)) else {
         return;
     };
+    if probed.is_some() {
+        crate::order::probe_cut();
+    }
     let Some(pool) = pool() else {
         // No pool: the chunk is made at the close, with the rest.
         return;
@@ -1025,7 +1068,8 @@ fn note_inline(rec: &Recording) {
 fn end_open(this: This, list: &List) -> Option<usize> {
     let rec = &list.rec;
     let (group, base) = {
-        let mut flow = rec.flow.lock().unwrap_or_else(|e| e.into_inner());
+        let mut noted = rec.noted();
+        let flow = &mut noted.flow;
         let group = flow.group.take()?;
         let base = flow.base;
         flow.reset();
@@ -1090,11 +1134,7 @@ pub(super) fn fresh(this: This) {
     // SAFETY: the title passes one of our lists.
     let list = unsafe { &*this.cast::<List>() };
     list.rec.inline.store(false, Relaxed);
-    list.rec
-        .flow
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .reset();
+    list.rec.noted().flow.reset();
 }
 
 /// Waits until the jobs of list `this` are done, before its release.
@@ -1121,13 +1161,13 @@ pub(super) fn drain(this: This) {
 fn replay(this: This, list: &List) {
     let _zone = simone_tracy::zone!("list: replay the noted calls");
     let rec = &list.rec;
-    let mut stream = std::mem::take(&mut *rec.stream.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut stream = std::mem::take(&mut rec.noted().stream);
     rec.state.fetch_and(!WAITING, Release);
     note_inline(rec);
     let to = stream.cmds.len();
     replay_range(this, &stream, 0, to);
     stream.clear();
-    *rec.stream.lock().unwrap_or_else(|e| e.into_inner()) = stream;
+    rec.noted().stream = stream;
 }
 
 /// Makes commands `from..to` of `stream` on list `this`, in order, on this
@@ -1146,13 +1186,91 @@ fn replay_cmds(this: This, stream: &Stream, prefix: &[Cmd], from: usize, to: usi
     let note = crate::tablefill::note();
     let scope = crate::cardzones::scope();
     crate::cardzones::set_scope(None);
-    for &cmd in prefix.iter().chain(&stream.cmds[from..to]) {
+    for &cmd in prefix {
         apply(this, stream, cmd);
+    }
+    let cmds = &stream.cmds[from..to];
+    if crate::order::join() {
+        // Barrier calls with no command between them go to the host as one
+        // call where that is the same (`SIMONE_BARRIER_JOIN`).
+        let mut at = 0;
+        while at < cmds.len() {
+            let run = barrier_run(&cmds[at..]);
+            if run > 1 {
+                apply_barrier_run(this, stream, &cmds[at..at + run]);
+                at += run;
+            } else {
+                apply(this, stream, cmds[at]);
+                at += 1;
+            }
+        }
+    } else {
+        for &cmd in cmds {
+            apply(this, stream, cmd);
+        }
     }
     crate::phasetimes::replay_phase(None);
     crate::cardzones::set_scope(scope);
     crate::tablefill::put_note(note);
     REPLAYING.set(before);
+}
+
+/// How many of `cmds` from the first on are barrier group calls with groups
+/// (they follow each other with no other command between).
+fn barrier_run(cmds: &[Cmd]) -> usize {
+    let with_groups = |c: &&Cmd| matches!(c, Cmd::BarrierGroups { n, at: Some(_) } if *n > 0);
+    cmds.iter().take_while(with_groups).count()
+}
+
+/// One group a barrier group call noted (`g`: kind and count, then where
+/// its records are, [`put_groups`]), as the title built it: its records in
+/// the arena.
+fn noted_group(s: &Stream, g: &[u64]) -> [u64; 2] {
+    let records = match g[1] {
+        0 => 0,
+        UNREAD_RECORDS => 8,
+        place => s.words.as_ptr().wrapping_add(place as usize - 1) as u64,
+    };
+    [g[0], records]
+}
+
+/// The `n` groups a barrier group call noted at `at`, as the title built
+/// them, their records in the arena.
+fn noted_groups(s: &Stream, n: u32, at: u32) -> Vec<[u64; 2]> {
+    let words = &s.words[at as usize..at as usize + 2 * n as usize];
+    words.chunks_exact(2).map(|g| noted_group(s, g)).collect()
+}
+
+/// [`noted_groups`] for one call, given to `with`: on the stack for the few
+/// groups a call has (up to [`GROUPS_ON_STACK`]; a vector was an allocation
+/// for each call), else as a vector. The groups are the same either way.
+fn with_noted_groups<R>(s: &Stream, n: u32, at: u32, with: impl FnOnce(&[[u64; 2]]) -> R) -> R {
+    let mut few = [[0u64; 2]; GROUPS_ON_STACK];
+    match few.get_mut(..n as usize) {
+        Some(few) => {
+            let words = &s.words[at as usize..at as usize + 2 * n as usize];
+            for (to, g) in few.iter_mut().zip(words.chunks_exact(2)) {
+                *to = noted_group(s, g);
+            }
+            with(few)
+        }
+        None => with(&noted_groups(s, n, at)),
+    }
+}
+
+/// Makes the barrier group calls `run` ([`barrier_run`]) on list `this`
+/// together (`super::barrier_groups_joined`).
+fn apply_barrier_run(this: This, s: &Stream, run: &[Cmd]) {
+    let calls: Vec<Vec<[u64; 2]>> = run
+        .iter()
+        .filter_map(|cmd| match *cmd {
+            Cmd::BarrierGroups { n, at: Some(at) } => Some(noted_groups(s, n, at)),
+            _ => None,
+        })
+        .collect();
+    let calls: Vec<(u32, *const u8)> =
+        calls.iter().map(|groups| (groups.len() as u32, groups.as_ptr().cast())).collect();
+    super::barrier_groups_joined(this, &calls);
 }
 
 /// Makes every command of `stream` on list `this`, in order.
@@ -1318,6 +1436,7 @@ fn pool() -> Option<&'static Pool> {
                 .spawn(move || {
                     simone_tracy::thread_name(&name);
                     crate::threadprio::replay_thread();
+                    crate::threadgroups::enter(crate::threadgroups::Group::Replay);
                     // For `SIMONE_SAMPLE`: what the pool threads spend time on.
                     crate::cpusample::note_thread(crate::cpusample::KIND_REPLAY);
                     loop {
@@ -1418,14 +1537,14 @@ pub(super) fn hand_over(this: This) -> bool {
     let Some(pool) = pool() else {
         return false;
     };
-    let mut stream = std::mem::replace(
-        &mut *rec.stream.lock().unwrap_or_else(|e| e.into_inner()),
-        spare_stream(),
-    );
+    let mut stream = {
+        let mut noted = rec.noted();
+        if streaming() {
+            noted.flow.reset();
+        }
+        std::mem::replace(&mut noted.stream, spare_stream())
+    };
     let to = stream.cmds.len();
-    if streaming() {
-        rec.flow.lock().unwrap_or_else(|e| e.into_inner()).reset();
-    }
     // A list that was made in part before its close has a state that its
     // stream does not show: not cut.
     if matches!(mode(), Mode::Chunks | Mode::Stream) && rec.inline.load(Relaxed) {
@@ -1469,21 +1588,18 @@ fn hand_over_stream(this: This, list: &List) -> bool {
     let Some(pool) = pool() else {
         return false;
     };
-    // (The stream's lock first, as a call that is noted takes them.)
-    let tail = std::mem::replace(
-        &mut *rec.stream.lock().unwrap_or_else(|e| e.into_inner()),
-        spare_stream(),
-    );
-    let mut flow = rec.flow.lock().unwrap_or_else(|e| e.into_inner());
+    let mut noted = rec.noted();
+    let Noted { stream, flow } = &mut *noted;
+    let tail = std::mem::replace(stream, spare_stream());
     let Some(group) = flow.group.take() else {
         // (Not reached: the list is open only with a group.)
-        *rec.stream.lock().unwrap_or_else(|e| e.into_inner()) = tail;
+        *stream = tail;
         return false;
     };
     let (base, prefix_len) = (flow.base, flow.prefix_len);
     let (draws, chunks) = (flow.all, flow.chunks + 1);
     flow.reset();
-    drop(flow);
+    drop(noted);
     // Nothing is waiting: the tail goes now, or it holds only the commands
     // that set the state again (and nothing was recorded since the last cut).
     rec.open.store(false, Release);
@@ -1701,6 +1817,12 @@ fn run_job(job: Job) {
     let _mark = crate::threadprio::job(at);
     let started = Instant::now();
     let ticks = crate::frametrace::thread_ticks();
+    let timed = crate::replaycost::begin();
+    // (`SIMONE_CUT_AB`: the paths of this turn, and the job timed with its
+    // draw-type commands.)
+    let turn = crate::cutab::begin(|| {
+        stream.cmds[from..to].iter().filter(|c| chunks::is_draw(c)).count()
+    });
     if let Some(chunk) = &chunk {
         chunk.group.started.get_or_init(Instant::now);
     }
@@ -1725,6 +1847,8 @@ fn run_job(job: Job) {
             None
         }
     };
+    crate::cutab::end(turn);
+    crate::replaycost::end(timed);
     let took = started.elapsed().as_nanos() as u64;
     RUN_NS.fetch_add(took, Relaxed);
     MAX_JOB_NS.fetch_max(took, Relaxed);
@@ -1985,20 +2109,11 @@ fn apply(this: This, s: &Stream, cmd: Cmd) {
         }
         Cmd::BarrierGroups { n, at: None } => super::barrier_groups(this, n, std::ptr::null()),
         Cmd::BarrierGroups { n, at: Some(at) } => {
-            // The groups as the title built them, their records in the arena.
-            let words = &s.words[at as usize..at as usize + 2 * n as usize];
-            let groups: Vec<[u64; 2]> = words
-                .chunks_exact(2)
-                .map(|g| {
-                    let records = match g[1] {
-                        0 => 0,
-                        UNREAD_RECORDS => 8,
-                        place => s.words.as_ptr().wrapping_add(place as usize - 1) as u64,
-                    };
-                    [g[0], records]
-                })
-                .collect();
-            super::barrier_groups(this, n, groups.as_ptr().cast());
+            // The same groups as a vector of them holds, and so the same
+            // host barriers after the drop of repeats (`crate::order`).
+            with_noted_groups(s, n, at, |groups| {
+                super::barrier_groups(this, n, groups.as_ptr().cast())
+            });
         }
         Cmd::CopyBuffer {
             dst,
@@ -3304,7 +3419,8 @@ mod tests {
         let pool = Pool::new();
         let group = Group::new(1, 0);
         {
-            let mut flow = list.rec.flow.lock().unwrap();
+            let mut noted = list.rec.noted();
+            let flow = &mut noted.flow;
             flow.group = Some(group.clone());
             flow.base = 0x77;
         }
@@ -3319,7 +3435,7 @@ mod tests {
         assert_eq!(list.rec.state.load(Acquire), 0);
         assert!(!list.rec.open.load(Acquire));
         assert!(list.rec.inline.load(Acquire));
-        assert!(list.rec.flow.lock().unwrap().group.is_none());
+        assert!(list.rec.noted().flow.group.is_none());
         assert_eq!(end_open(this, &list), None);
         // A new recording starts clean.
         fresh(this);
@@ -3604,6 +3720,61 @@ mod tests {
         // A kind the host does not read is not followed. No records: none.
         assert_eq!(words[5], UNREAD_RECORDS);
         assert_eq!(words[7], 0);
+    }
+
+    /// The replay of one barrier call builds its groups on the stack or as
+    /// a vector. The host must get the same groups either way: the drop of
+    /// repeats (`SIMONE_BARRIER_DEDUP`) and the twin batch read them.
+    #[test]
+    fn the_groups_of_a_replayed_call_are_the_same_on_the_stack_and_as_a_vector() {
+        use crate::barriers::{GROUP_BUFFER, GROUP_TEXTURE};
+        let (four, _buffers, _textures) = title_groups();
+        let kind_and_count = |kind: u32, count: u32| u64::from(kind) | u64::from(count) << 32;
+        // 4 and 8 groups are built on the stack, 12 are past its limit.
+        for times in [1usize, 2, 3] {
+            let title: Vec<RawGroup> = (0..times)
+                .flat_map(|_| four.iter())
+                .map(|g| RawGroup {
+                    kind: g.kind,
+                    count: g.count,
+                    records: g.records,
+                })
+                .collect();
+            let n = title.len() as u32;
+            assert_eq!(n as usize <= GROUPS_ON_STACK, times < 3);
+            let mut s = Stream::default();
+            // (A call before it: the groups do not start at the first word.)
+            put_groups(&mut s, 1, title.as_ptr().cast()).unwrap();
+            let at = put_groups(&mut s, n, title.as_ptr().cast()).unwrap();
+            assert_ne!(at, 0);
+            let as_vector = noted_groups(&s, n, at);
+            let given = with_noted_groups(&s, n, at, |groups| groups.to_vec());
+            assert_eq!(given, as_vector, "{n} groups");
+            assert_eq!(given.len(), n as usize);
+            // Each group is the title's: its kind and count, and its
+            // records in the arena.
+            for (i, group) in given.iter().enumerate() {
+                // SAFETY: the records that the call noted in the arena.
+                let records = |bytes: usize| unsafe {
+                    std::slice::from_raw_parts(group[1] as usize as *const u8, bytes)
+                };
+                match i % 4 {
+                    0 => {
+                        assert_eq!(group[0], kind_and_count(GROUP_BUFFER, 2));
+                        assert_eq!(&records(80)[..40], &[0xB1; 40]);
+                        assert_eq!(&records(80)[40..], &[0xB2; 40]);
+                    }
+                    1 => {
+                        assert_eq!(group[0], kind_and_count(GROUP_TEXTURE, 1));
+                        assert_eq!(records(64), &[0x71; 64]);
+                    }
+                    // A kind the host does not read: a place that is not null.
+                    2 => assert_eq!(*group, [kind_and_count(7, 3), 8]),
+                    // No records.
+                    _ => assert_eq!(*group, [kind_and_count(GROUP_BUFFER, 4), 0]),
+                }
+            }
+        }
     }
 
     #[test]
@@ -3990,6 +4161,6 @@ mod tests {
         assert!(!called);
         assert!(crate::list::with_recording_part(std::ptr::null(), |_, _| called = true).is_none());
         assert!(!called);
-        assert!(list.rec.stream.lock().unwrap().cmds.is_empty());
+        assert!(list.rec.noted().stream.cmds.is_empty());
     }
 }

@@ -407,8 +407,9 @@ struct Line {
     stages: [u64; STAGES],
     /// The title's camera: x, y, z and heading ([`camera`]).
     camera: Option<[f32; 4]>,
-    /// `SIMONE_REPLAY_ALTERNATE`: whether the replay pool's priority
-    /// switches apply from this frame's end on (`crate::threadprio`).
+    /// With an alternation (`SIMONE_REPLAY_ALTERNATE`,
+    /// `SIMONE_RECORD_ALTERNATE`, `SIMONE_SPLIT_ALTERNATE`): whether what
+    /// alternates applies from this frame's end on (`crate::threadprio`).
     alternate: Option<bool>,
 }
 

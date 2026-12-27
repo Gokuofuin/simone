@@ -218,10 +218,13 @@ pub(crate) fn mapped(
 /// (`crate::host` `HostList::layouts_submitted`), so each host texture's
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
-/// between the host queues.
+/// between the host queues. The lists of the runs from `with_behind` on go
+/// to the queue in the `ExecuteCommandLists` call of this list
+/// (`readbacks::first_with_behind`).
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
+    with_behind: usize,
     number: u64,
     moved: &mut Vec<usize>,
 ) -> Option<ID3D12CommandList> {
@@ -229,7 +232,7 @@ pub(crate) fn behind(
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
-    let buffer_copies = readbacks::copies(host, runs, number);
+    let buffer_copies = readbacks::copies(host, runs, with_behind, number);
     if kept.is_empty() && buffer_copies.is_empty() {
         return None;
     }

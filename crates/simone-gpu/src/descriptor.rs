@@ -13,6 +13,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 pub(crate) mod host;
 #[cfg(test)]
 mod read_tests;
+mod shapehash;
 pub(crate) mod stage;
 
 /// Offline translation as on a host whose view heap ends in the null slot
@@ -628,7 +629,7 @@ fn shape_at(n: usize) -> Option<&'static Shape> {
     SHAPE_PAGES.get(n / SHAPE_PAGE)?.get()?.get(n % SHAPE_PAGE)?.get()
 }
 
-/// The shapes' numbers by their words' hash ([`shape_hash`]), read with no
+/// The shapes' numbers by their words' hash (`shapehash`), read with no
 /// lock: at the place a hash begins and the places after it, a shape's
 /// number and one; 0 ends the search. A place is stored once, under
 /// [`VIEWS`]' lock, after its shape is in its page. Twice as many places as
@@ -638,17 +639,6 @@ fn shape_at(n: usize) -> Option<&'static Shape> {
 /// here, without the lock every recording thread would wait for.)
 static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
-
-/// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
-/// its high bits in [`SHAPE_INDEX`].
-fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
-    }
-    h
-}
 
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
 /// place for its number if it has none.
@@ -696,7 +686,7 @@ thread_local! {
 fn shape_number(shape: Shape) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let h = shape_hash(&shape);
+    let h = shapehash::of(&shape);
     let at = h as usize % SHAPE_NUMBERS_KEPT;
     let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
         Some(Some((s, n))) if *s == shape => Some(*n),
@@ -1187,8 +1177,13 @@ fn wait_for(resource: usize, handle: u64) {
         slots.len() > MOST
     };
     if many {
-        // Makes it, and notes it made.
-        let _ = crate::resource::host_copy(resource as This);
+        // Makes it, and notes it made. Another thread may have made it just
+        // before, and `make_waiting` may have taken that making's note before
+        // this slot was noted: noted again (an extra note finds nothing
+        // waiting).
+        if crate::resource::host_copy(resource as This).is_some() {
+            texture_made(resource);
+        }
     } else if !crate::resource::host_waits(resource as This) {
         // Made by another thread since the slot was looked at: that making
         // may have been taken by `make_waiting` before this slot was noted.

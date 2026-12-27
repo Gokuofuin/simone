@@ -312,6 +312,11 @@ pub(crate) struct Writes {
     pub(crate) shadow: Arc<Shadow>,
     /// Sorted, nonempty intervals. Overlapping and touching intervals are joined.
     pub(crate) ranges: Vec<(usize, usize)>,
+    /// A copy of the list wrote the card copy (`HostList::readback_copied`),
+    /// which makes the buffer a copy destination by the legacy state rules
+    /// to the end of the list's `ExecuteCommandLists` call
+    /// ([`left_as_destination`]).
+    pub(crate) copied: bool,
 }
 
 impl Writes {
@@ -335,6 +340,9 @@ pub(super) struct Copy {
     buffer: ID3D12Resource,
     /// Sorted, joined ranges copied, as offsets in the object.
     ranges: Vec<(usize, usize)>,
+    /// The card buffer is a copy destination by the legacy state rules where
+    /// the list behind the submission reads it ([`left_as_destination`]).
+    destination: bool,
     /// A copy that only compares (the check): title memory's hash at a
     /// read, with the object's `seq` and `sent` then.
     #[cfg(feature = "diagnostics")]
@@ -354,18 +362,70 @@ pub(crate) struct Back {
     frame: u64,
 }
 
+/// The first of a submission's runs whose list goes to the queue in the
+/// `ExecuteCommandLists` call of the list behind them (`super::behind`).
+/// `groups_of` names for each run the group of host lists its list is in
+/// (rising; one call for each group, `crate::host` `Host::send_groups`), and
+/// `behind` the group of the list behind them: the groups closed when it is
+/// recorded. The lists of the runs before it went with an earlier call (a
+/// list that ends at a bottom-of-pipe write closes its group); every run's
+/// where no group was closed.
+pub(crate) fn first_with_behind(groups_of: &[usize], behind: usize) -> usize {
+    groups_of.partition_point(|&group| group < behind)
+}
+
+/// Whether the card copy of a readback object is a copy destination by the
+/// legacy state rules where the list behind its submission reads it: a copy
+/// of run `run` wrote it (`copied`), and that run's list goes in the
+/// `ExecuteCommandLists` call of the list behind the runs (the runs from
+/// `with_behind` on, [`first_with_behind`]).
+///
+/// The card buffers are made by the legacy creation calls, so the legacy
+/// rules hold for them: a copy into a buffer in the common state promotes
+/// it to the copy-destination state, the state stays to the end of the
+/// call, and a buffer in a write state is no copy source. The global
+/// barrier behind the title's copy (`crate::barriers::Wait::CopyAfter`)
+/// orders the two copies for the card, and names no buffer: the state is
+/// as it was. At the end of each call a buffer is in the common state again,
+/// so a copy of an earlier call leaves nothing. A buffer that only shaders
+/// wrote is not named: the state a view gives it is not known here, and the
+/// UAV barrier ahead of the copies waits for those writes.
+fn left_as_destination(run: usize, with_behind: usize, copied: bool) -> bool {
+    copied && run >= with_behind
+}
+
+/// The places in `buffers` (each a card buffer's identity, and whether it
+/// is a copy destination, [`left_as_destination`]) of the buffers the
+/// barrier call ahead of the copies takes to the copy-source state: each
+/// such buffer once, as one call may name a buffer once.
+fn to_source<K: PartialEq>(buffers: &[(K, bool)]) -> Vec<usize> {
+    let mut places: Vec<usize> = Vec::new();
+    for (i, (buffer, destination)) in buffers.iter().enumerate() {
+        if *destination && !places.iter().any(|&p| buffers[p].0 == *buffer) {
+            places.push(i);
+        }
+    }
+    places
+}
+
 /// The ranges of readback objects the lists of `runs` declared written
 /// (`HostList::readback_writes`), joined per object generation, with one
 /// read-back buffer per object; with the check,
 /// the compares asked for at reads of objects this submission does not
-/// write.
-pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> {
+/// write. The lists of the runs from `with_behind` on go to the queue in
+/// the call of the list that holds the copies ([`first_with_behind`]).
+pub(super) fn copies(
+    host: &Host,
+    runs: &[&HostList],
+    with_behind: usize,
+    number: u64,
+) -> Vec<Copy> {
     if !ANY.load(Relaxed) {
         return Vec::new();
     }
-    let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>)> = Vec::new();
-    for run in runs {
-        for Writes { shadow, mut ranges } in run.readback_writes() {
+    let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>, bool)> = Vec::new();
+    for (i, run) in runs.iter().enumerate() {
+        for Writes { shadow, mut ranges, copied } in run.readback_writes() {
             let Some(rb) = shadow.readback().cloned() else { continue };
             ranges.retain_mut(|(from, to)| {
                 *from = from.saturating_sub(rb.start);
@@ -375,9 +435,13 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             if ranges.is_empty() {
                 continue;
             }
-            match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
-                Some((_, _, merged)) => merged.extend(ranges),
-                None => writes.push((rb, shadow, ranges)),
+            let destination = left_as_destination(i, with_behind, copied);
+            match writes.iter_mut().find(|(object, _, _, _)| Arc::ptr_eq(object, &rb)) {
+                Some((_, _, merged, left)) => {
+                    merged.extend(ranges);
+                    *left |= destination;
+                }
+                None => writes.push((rb, shadow, ranges, destination)),
             }
         }
     }
@@ -385,7 +449,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
         add(WRITER_SUBMISSIONS, 1);
     }
     let mut out = Vec::with_capacity(writes.len());
-    for (rb, shadow, ranges) in writes {
+    for (rb, shadow, ranges, destination) in writes {
         if !*rb.lock_alive() {
             continue;
         }
@@ -398,6 +462,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             shadow,
             buffer,
             ranges: joined(ranges),
+            destination,
             #[cfg(feature = "diagnostics")]
             verify: None,
         });
@@ -417,22 +482,53 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
                 continue;
             };
             let len = rb.len;
-            out.push(Copy { rb, shadow, buffer, ranges: vec![(0, len)], verify: Some(v) });
+            out.push(Copy {
+                rb,
+                shadow,
+                buffer,
+                ranges: vec![(0, len)],
+                // (No list of this submission writes it: in the common state.)
+                destination: false,
+                verify: Some(v),
+            });
         }
     }
     out
 }
 
-/// Records `copies` on `list`, behind what the submission's shaders wrote.
+/// Records `copies` on `list`, behind what the submission's shaders and
+/// copies wrote: one barrier call for all of them, then the copies. The
+/// call waits for the shaders' writes (the UAV barrier that names no
+/// resource) and takes each card buffer a copy of the same
+/// `ExecuteCommandLists` call left as a copy destination to the copy-source
+/// state ([`left_as_destination`], [`to_source`]): the read is then valid
+/// by the legacy state rules too (the debug layer's id 538 otherwise), and
+/// the card is told of the one buffer's write-to-read order by name. The
+/// buffers are in the common state again when the call ends.
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
+    use windows::core::Interface;
     if copies.is_empty() {
         return;
     }
+    let buffers: Vec<_> =
+        copies.iter().map(|c| (c.shadow.buffer.as_raw(), c.destination)).collect();
+    let mut barriers = Vec::with_capacity(1 + copies.len());
+    barriers.push(D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        ..Default::default()
+    });
+    barriers.extend(to_source(&buffers).into_iter().map(|place| {
+        crate::host::transition(
+            &copies[place].shadow.buffer,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )
+    }));
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        list.ResourceBarrier(&barriers);
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
