@@ -192,6 +192,18 @@ pub fn run(
     simone_hle::modules::d3d12x::stacks_at_stall(simone_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    simone_gpu::twinfill::full_copies(
+        simone_game::full_copies::FULL_COPIES
+            .iter()
+            .map(|p| simone_gpu::twinfill::FullCopy {
+                hash: p.hash,
+                group: p.group,
+                destination: p.destination,
+                constants: p.constants,
+                first_slice: p.first_slice,
+            })
+            .collect(),
+    );
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
@@ -217,6 +229,7 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::detail(&hash, image.base());
+    crate::hooks::far_lod(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]

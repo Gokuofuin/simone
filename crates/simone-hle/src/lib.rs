@@ -29,6 +29,7 @@ macro_rules! assert_layout {
 }
 
 pub mod detail;
+pub mod farlod;
 pub mod firstperson;
 mod host;
 pub mod modules;

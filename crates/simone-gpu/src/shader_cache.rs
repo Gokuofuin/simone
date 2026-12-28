@@ -121,6 +121,13 @@ fn host_values(hash: &mut blake3::Hasher) {
         hash.update(&[0]);
     }
     hash.update(&simone_shader::emit::shader_opt().to_le_bytes());
+    // And whether the 16-bit outputs between the stages travel packed: the switch (above) and
+    // what the host's pixel programs can read say it together. Every program of a run has the
+    // same answer, so no pipeline joins two stages of different forms.
+    if simone_shader::emit::packed_outputs() {
+        hash.update(b"packed outputs");
+        hash.update(&[0]);
+    }
 }
 
 /// The digest (hex) of this host's translation settings ([`host_values`]):

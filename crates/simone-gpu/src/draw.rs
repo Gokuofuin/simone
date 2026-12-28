@@ -392,6 +392,14 @@ pub(crate) struct State {
     /// while both are the same they are not noted again
     /// ([`State::targets_used`]). Dropped whenever the targets are set.
     targets_noted: Option<((u64, u64), u32)>,
+    /// The dispatch about to be bound writes all that a waiting fill would, and
+    /// its fill is taken away ([`State::covers`]): the others need not be made
+    /// for it.
+    covering: bool,
+    /// Whether draws into the bound targets are left out because the depth
+    /// target is a light's shadow map that this frame holds
+    /// (`crate::shadowhalf`). None: not asked since the targets were set.
+    half: Option<bool>,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
@@ -1921,6 +1929,94 @@ fn heap_pass_class_report(frames: f64, passes: u64) {
     );
 }
 
+/// The time from which a pass over the heap's buffer views is said.
+const LONG_PASS: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Why a pass over the heap's buffer views looked at every slot, if it did:
+/// what the logs were asked for since the pass before.
+#[derive(Clone, Copy)]
+struct PassCause {
+    /// The heap had no pass before.
+    first: bool,
+    /// Changes of host copies told since, and whether the log lost some.
+    changes: u64,
+    changes_lost: bool,
+    /// Views releases ended since, and whether the log lost some.
+    ended: u64,
+    ended_lost: bool,
+}
+
+impl PassCause {
+    /// In words, with the logs' limits; empty for a pass that had them all.
+    fn words(&self, changes_kept: usize, ended_kept: usize) -> String {
+        if self.first {
+            return "the first pass over this heap".into();
+        }
+        let mut words = Vec::new();
+        if self.changes_lost {
+            words.push(format!(
+                "{} changes of host copies since the pass before, the log keeps {changes_kept}",
+                self.changes
+            ));
+        }
+        if self.ended_lost {
+            words.push(format!("{} views ended since the pass before, the log keeps {ended_kept}", self.ended));
+        }
+        words.join("; ")
+    }
+}
+
+/// A pass that took [`LONG_PASS`] or more.
+struct LongPass {
+    all: bool,
+    cause: PassCause,
+    /// As [`HEAP_PASS_WHY`].
+    why: [u64; 5],
+    slots: usize,
+    /// Host views made in it, and the host copies.
+    views: u64,
+    copies: crate::copystock::Here,
+    took: std::time::Duration,
+    /// Of that, how long its thread ran on a processor.
+    ran: std::time::Duration,
+}
+
+/// Says a long pass. One that looked at every slot always; of the others,
+/// which come every frame on a slow processor, the first 64.
+fn say_long_pass(pass: &LongPass) {
+    static NAMED: AtomicU64 = AtomicU64::new(0);
+    let cause = if pass.all {
+        format!(
+            "every slot ({})",
+            pass.cause.words(crate::perf_flags::heap_change_log(), crate::descriptor::ENDED_LOG)
+        )
+    } else {
+        if NAMED.fetch_add(1, Ordering::Relaxed) >= 64 {
+            return;
+        }
+        format!(
+            "the slots something named ({} written, {} whose view ended, {} whose host copies changed, by {} changes; \
+             the first 64 such passes are said)",
+            pass.why[0], pass.why[1], pass.why[2], pass.cause.changes
+        )
+    };
+    let copies = &pass.copies;
+    tracing::info!(
+        "heap buffer views: a long pass over {cause}: {:.1} ms, {:.1} ms of it on a processor; {} slots, {} views made, \
+         {} host copies made of {} MB in {:.1} ms ({} of their buffers made ahead), {:.1} ms to store them and send \
+         their first bytes",
+        pass.took.as_secs_f64() * 1e3,
+        pass.ran.as_secs_f64() * 1e3,
+        pass.slots,
+        pass.views,
+        copies.copies,
+        copies.bytes >> 20,
+        copies.make_ns as f64 / 1e6,
+        copies.stocked,
+        copies.store_ns as f64 / 1e6,
+    );
+}
+
 /// Of the views looked at, by what named them: the slot was written; a
 /// release ended its view; the host copies of its memory changed; a pass
 /// over every slot (a heap's first, or after more releases or changes than
@@ -2708,6 +2804,8 @@ impl State {
             targets_key,
             depth_state,
             targets_noted,
+            covering,
+            half,
             topology,
             topology_set,
             target_handles,
@@ -2767,6 +2865,8 @@ impl State {
         *targets_key = 0;
         *depth_state = 0;
         *targets_noted = None;
+        *covering = false;
+        *half = None;
         *topology = 0;
         *topology_set = false;
         target_handles.reuse();
@@ -2959,6 +3059,99 @@ impl State {
         out
     }
 
+    /// Whether a draw is left out because its target is a light's shadow map
+    /// that this frame holds (`crate::shadowhalf`). A draw whose program
+    /// stores something besides the depth is never left out.
+    #[inline]
+    fn held_shadow(&mut self, list: &HostList) -> bool {
+        if !crate::shadowhalf::on() || self.depth == 0 || !self.targets.is_empty() {
+            return false;
+        }
+        let held = match self.half {
+            Some(held) => held,
+            None => {
+                let held = self.shadow_asked(list);
+                self.half = Some(held);
+                held
+            }
+        };
+        let left = held
+            && crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| {
+                !p.stages.iter().any(|s| s.translated().stores || s.translated().stores_images)
+            });
+        if left {
+            crate::shadowhalf::add(crate::shadowhalf::N::Left, 1);
+        }
+        left
+    }
+
+    /// The first draw since the targets were set: whether its face of a
+    /// light's shadow map is held, the map put back if this is the first
+    /// draw into it in a frame that holds it.
+    fn shadow_asked(&mut self, list: &HostList) -> bool {
+        use crate::shadowhalf::{Answer, now};
+        const ARRAY: i32 = 4;
+        let Some(view) = self.depth_view.and_then(|r| r.depth_desc()) else {
+            return false;
+        };
+        if view.ViewDimension.0 != ARRAY {
+            return false;
+        }
+        let Some((depth, Some(twin))) = crate::resource::host_side(self.depth as This) else {
+            return false;
+        };
+        if !crate::shadowhalf::takes(depth.shape(), twin.through.is_some()) {
+            return false;
+        }
+        // SAFETY: the member that goes with the dimension.
+        let slices = unsafe { view.Anonymous.Texture2DArray };
+        // (A view of several slices names no one face: no constants, drawn.)
+        let words = (slices.ArraySize == 1).then(|| self.light_words()).flatten();
+        let (frame, holds) = now();
+        match twin.half.drawn(frame, holds, list.id(), slices.FirstArraySlice, words.as_ref()) {
+            Answer::Draw => false,
+            Answer::Leave => true,
+            Answer::PutBack(faces) => {
+                self.targets_used(list);
+                list.shadow_put_back(&depth, &twin, &faces);
+                true
+            }
+        }
+    }
+
+    /// The view constants of the light whose shadow map is drawn: in a table
+    /// of the draw, just behind the frame's constants. Read from the title's
+    /// memory as it is now.
+    fn light_words(&self) -> Option<crate::shadowhalf::Words> {
+        use crate::shadowhalf::{BEFORE_BYTES, VIEW_BYTES, WORDS};
+        /// The bytes of a descriptor, and how many of a table are looked at.
+        const STEP: u64 = 32;
+        const MOST: u64 = 16;
+        for root in &self.graphics {
+            let &Root::Table(table) = root else { continue };
+            let Some(heap) = self.heap_of(table) else { continue };
+            let constants = |i: u64| match crate::descriptor::view(table + i * STEP) {
+                Some(View::Constant(address, size)) => Some((address, size)),
+                _ => None,
+            };
+            let last = (0..MOST).take_while(|i| heap.index(table + i * STEP).is_some()).count() as u64;
+            for i in 1..last {
+                let Some((address, VIEW_BYTES)) = constants(i) else { continue };
+                if !matches!(constants(i - 1), Some((_, BEFORE_BYTES))) {
+                    continue;
+                }
+                let mut bytes = [0u8; WORDS * 4];
+                if !crate::host::read_title(address as *const u8, &mut bytes) {
+                    return None;
+                }
+                return Some(std::array::from_fn(|w| {
+                    u32::from_le_bytes([bytes[w * 4], bytes[w * 4 + 1], bytes[w * 4 + 2], bytes[w * 4 + 3]])
+                }));
+            }
+        }
+        None
+    }
+
     /// The host pipeline a draw with `p`, the bound pipeline's, runs with:
     /// its quad mask variant (`crate::pipeline::quad_pipeline`) when the quad
     /// sample mask leaves out pixels of the quad, with their bits for its
@@ -3139,6 +3332,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
+        self.half = None;
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
@@ -3665,6 +3859,14 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = simone_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        // The fills of twins that this may see (`crate::twinfill`), before
+        // anything is set.
+        if list.fills_wait() {
+            let any = |f: fn(&crate::pipeline::host::Stage) -> bool| p.stages.iter().any(f);
+            if any(|s| s.plan.unnamed_images) || !self.covering && any(|s| s.translated().stores_images) {
+                list.fills_first(crate::twinfill::N::Stores);
+            }
+        }
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -4337,6 +4539,11 @@ impl State {
             }
         }
         let started = std::time::Instant::now();
+        // What the pass costs, for the line of a long one ([`say_long_pass`]).
+        let _stock = crate::copystock::pass();
+        let copies_before = crate::copystock::here();
+        let makings_before = crate::descriptor::host::makings_here();
+        let ticks_before = (crate::replaycost::ticks(), crate::replaycost::thread_ticks());
         // With `SIMONE_CARD_TIMES`: the pass is timed in parts (`split`). The
         // marks are `Instant`s taken only then: 1 for the lock wait and 1
         // after it, 1 at the start of the loop and 1 at its end, 1 after the
@@ -4381,6 +4588,13 @@ impl State {
         let ended = crate::descriptor::ended_count();
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
+        let cause = PassCause {
+            first: picks.passes == 0,
+            changes: seq - picks.seq,
+            changes_lost: changes.is_none(),
+            ended: ended - picks.ended,
+            ended_lost: entries.is_none(),
+        };
         let mut slots = host.buffer_changes();
         let drained = slots.len() as u64;
         z_logs.end();
@@ -4710,7 +4924,22 @@ impl State {
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let took = started.elapsed();
+        HEAP_BUFFER_MICROS.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+        if took >= LONG_PASS {
+            let ran = (crate::replaycost::thread_ticks() - ticks_before.1) as f64
+                / (crate::replaycost::ticks() - ticks_before.0).max(1) as f64;
+            say_long_pass(&LongPass {
+                all,
+                cause,
+                why,
+                slots: slots.len(),
+                views: crate::descriptor::host::makings_here() - makings_before,
+                copies: crate::copystock::here().since(copies_before),
+                took,
+                ran: took.mul_f64(ran.clamp(0.0, 1.0)),
+            });
+        }
         if timed {
             let micros = started.elapsed().as_micros() as u64;
             for (sum, n) in HEAP_PASS_TIMES.iter().zip([1, micros, drained, slots.len() as u64, u64::from(all)]) {
@@ -4978,7 +5207,14 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        let covered = if list.fills_wait() && !threads { self.covers(list, p, [x, y, z]) } else { None };
+        self.covering = covered.is_some();
+        let bound = self.bind(list, p, true);
+        self.covering = false;
+        if !bound {
+            if let Some(covered) = covered {
+                list.fill_done(covered, false);
+            }
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -5033,7 +5269,52 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
+        if let Some(covered) = covered {
+            list.fill_done(covered, true);
+        }
         DISPATCHED.add(1);
+    }
+
+    /// Before a dispatch of `groups` groups of `p`: the waiting fill of a twin
+    /// it writes every texel of (`crate::twinfill::covers`), taken away. By the
+    /// title's own records and constants as they are now, which is what the
+    /// bind gives the program.
+    fn covers(&self, list: &HostList, p: &HostPipeline, groups: [u32; 3]) -> Option<crate::twinfill::Covered> {
+        let [stage] = &p.stages[..] else { return None };
+        let program = crate::twinfill::program(&stage.shader.hash)?;
+        let found = (|| {
+            if stage.translated().replaced {
+                return None;
+            }
+            let [table] = &stage.plan.tables[..] else { return None };
+            let Some(Root::Table(at)) = self.roots_ref(true).get(usize::from(table.slot)) else { return None };
+            let view = |entry: u32| crate::descriptor::view(at + u64::from(entry) * 32);
+            let View::Unordered(resource, _, Some(desc)) = view(program.destination)? else { return None };
+            let View::Constant(address, size) = view(program.constants)? else { return None };
+            let word = u64::from(program.first_slice) * 4;
+            let mut first = [0u8; 4];
+            if address == 0
+                || word + 4 > u64::from(size)
+                || !crate::host::read_title((address + word) as *const u8, &mut first)
+            {
+                return None;
+            }
+            let (depth, _) = crate::resource::host_side(resource as This)?;
+            // SAFETY: a live texture.
+            let d = unsafe { depth.texture.GetDesc() };
+            let size = [u32::try_from(d.Width).ok()?, d.Height];
+            let all = d.SampleDesc.Count == 1
+                && crate::twinfill::covers(program, groups, size, depth.shape(), &desc, u32::from_le_bytes(first));
+            all.then_some(depth)
+        })();
+        match found {
+            // (None where no fill of it waits: it was made, or never asked.)
+            Some(depth) => list.fill_covered(&depth),
+            None => {
+                crate::twinfill::add(crate::twinfill::N::NotShown, 1);
+                None
+            }
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5817,7 +6098,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
-        if self.masked_out() {
+        if self.masked_out() || self.held_shadow(list) {
             return;
         }
         // More than 65,535 groups in a dimension is undefined on the host
@@ -7438,7 +7719,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
-        if self.masked_out() {
+        if self.masked_out() || self.held_shadow(list) {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -7619,7 +7900,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
-        if self.masked_out() {
+        if self.masked_out() || self.held_shadow(list) {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -7698,7 +7979,7 @@ impl State {
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
         // (done: nothing of it exists)
-        if kind != DISPATCH && self.masked_out() {
+        if kind != DISPATCH && (self.masked_out() || self.held_shadow(list)) {
             return true;
         }
         zone_checks.end();
@@ -8618,6 +8899,20 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pass_over_every_slot_says_what_made_it_so() {
+        let cause = PassCause { first: false, changes: 11_400, changes_lost: true, ended: 2, ended_lost: false };
+        assert_eq!(
+            cause.words(4096, 16_384),
+            "11400 changes of host copies since the pass before, the log keeps 4096"
+        );
+        let both = PassCause { ended: 20_000, ended_lost: true, ..cause };
+        assert!(both.words(4096, 16_384).ends_with("4096; 20000 views ended since the pass before, the log keeps 16384"));
+        // A heap's first pass is that, whatever the logs lost before it.
+        assert_eq!(PassCause { first: true, ..both }.words(4096, 16_384), "the first pass over this heap");
+        assert_eq!(PassCause { changes_lost: false, ..cause }.words(4096, 16_384), "");
+    }
 
     #[test]
     fn forgetting_a_heap_drops_only_that_heaps_picks() {

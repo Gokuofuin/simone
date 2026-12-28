@@ -145,6 +145,42 @@ pub(crate) fn heap_pass_batch() -> bool {
     env_opt_in(&ON, "SIMONE_HEAP_PASS_BATCH", "heap pass: one refresh step for all spans")
 }
 
+/// The card buffers of the host copies the first heap pass after a load
+/// makes are made ahead of it on a service thread (`crate::copystock`). Off
+/// by default.
+#[inline]
+pub(crate) fn copy_stock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(&ON, "SIMONE_COPY_STOCK", "card buffers of host copies made ahead while the world loads")
+}
+
+/// How many changes of host copies the log for the heap pass keeps
+/// (`crate::descriptor::stage::changes_in`): more of them between two passes
+/// and the pass looks at every slot. [`CHANGE_LOG_LEAST`] by default.
+#[inline]
+pub(crate) fn heap_change_log() -> usize {
+    static KEPT: OnceLock<usize> = OnceLock::new();
+    *KEPT.get_or_init(|| {
+        let value = std::env::var("SIMONE_HEAP_CHANGE_LOG").ok();
+        let kept = change_log_of(value.as_deref());
+        tracing::info!(kept, "perf: changes of host copies kept for the heap pass (SIMONE_HEAP_CHANGE_LOG)");
+        kept
+    })
+}
+
+/// The least and the most changes [`heap_change_log`] gives.
+pub(crate) const CHANGE_LOG_LEAST: usize = 4096;
+const CHANGE_LOG_MOST: usize = 1 << 20;
+
+/// [`heap_change_log`] for a switch whose value is `value`: the least where
+/// it is not set or no number.
+fn change_log_of(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(CHANGE_LOG_LEAST)
+        .clamp(CHANGE_LOG_LEAST, CHANGE_LOG_MOST)
+}
+
 /// A build of a transient table's list (`State::stand`) decodes each entry's
 /// record from the 32 bytes the build's loop read already, and passes it to
 /// `bytes_word` and `list_entry`, in place of reading the record again there
@@ -236,7 +272,7 @@ pub(crate) fn lazy_entries() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{flag_on, flag_set, flag_yes, lazy_on};
+    use super::{CHANGE_LOG_LEAST, CHANGE_LOG_MOST, change_log_of, flag_on, flag_set, flag_yes, lazy_on};
     use std::ffi::OsStr;
 
     #[test]
@@ -248,6 +284,15 @@ mod tests {
         for off in ["0", "off", "", "2", "yes", "true"] {
             assert!(!lazy_on(Some(OsStr::new(off))), "{off:?} must keep the switch off");
         }
+    }
+
+    #[test]
+    fn the_change_log_keeps_its_least_unless_a_larger_number_is_set() {
+        for least in [None, Some(""), Some("on"), Some("-1"), Some("0"), Some("100"), Some("4096")] {
+            assert_eq!(change_log_of(least), CHANGE_LOG_LEAST, "{least:?}");
+        }
+        assert_eq!(change_log_of(Some(" 65536 ")), 65_536);
+        assert_eq!(change_log_of(Some("99999999")), CHANGE_LOG_MOST);
     }
 
     #[test]

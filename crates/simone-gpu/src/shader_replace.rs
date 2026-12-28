@@ -198,6 +198,24 @@ fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
+/// The hash of all the usable files say, for what is kept across runs of the programs they are
+/// used for (`crate::pipeline`, its index); `None` if the folder was not read.
+pub(crate) fn digest() -> Option<[u8; 32]> {
+    let files = FOLDER.get()?.as_ref().ok()?;
+    let mut keys: Vec<_> = files.keys().collect();
+    keys.sort();
+    let mut hash = blake3::Hasher::new();
+    for key in keys {
+        let file = &files[key];
+        let declared = format!("{key:?} {:?} {} {:?}", file.views, file.heap, file.interface);
+        for part in [declared.as_bytes(), &file.bytes[..]] {
+            hash.update(&(part.len() as u64).to_le_bytes());
+            hash.update(part);
+        }
+    }
+    Some(*hash.finalize().as_bytes())
+}
+
 /// The replacements' folder: `SIMONE_SHADER_REPLACE` when set, else the
 /// first that exists of `<executable's folder>\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.
@@ -599,9 +617,22 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
-/// declares added to the interface. The file's path when it did.
-pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+/// declares added to the interface. The file's path when it did. None is put
+/// in with `packs_halves` (`simone_shader::emit::packs_halves` of the
+/// program's container): a file's 16-bit inputs and outputs are 32-bit floats.
+pub fn apply(hash: &str, stage: &str, packs_halves: bool, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
+    if packs_halves {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement refused: the program shares 16-bit values with the stage at its other side, which \
+             travel two to a dword (SIMONE_PACKED_OUTPUTS); the translation is used"
+        );
+        return None;
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {

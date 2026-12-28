@@ -373,6 +373,9 @@ pub(crate) struct Plan {
     /// The user-data entry that holds structure view k's title address:
     /// (root parameter, dword).
     pub(crate) structure_user: [Option<(u8, u32)>; simone_shader::emit::sites::RTAS_VIEWS as usize],
+    /// It can reach a texture that its tables' entries do not name: from the
+    /// heap, by an entry it computes, or by code of a replacement's.
+    pub(crate) unnamed_images: bool,
     /// The used-resource entries read through tables.
     pub(crate) table_used: Vec<simone_shader::UsedResource>,
     /// The tables whose user-data dword the stage reads or whose entries it
@@ -437,7 +440,7 @@ impl Plan {
             .collect();
         slots.sort_unstable();
         slots.dedup();
-        let tables = slots
+        let tables: Vec<TablePlan> = slots
             .into_iter()
             .map(|slot| {
                 let used: Vec<_> = table_used.iter().filter(|u| u.slot == slot).copied().collect();
@@ -487,7 +490,11 @@ impl Plan {
                 }
             })
             .collect();
+        let from_heap = |u: &simone_shader::UsedResource| matches!(u.root, RootType::ResourceHeap | RootType::Other(_));
         Plan {
+            unnamed_images: t.replaced
+                || t.images
+                    && (t.used.iter().any(from_heap) || tables.iter().any(|t| t.every_slot || !t.indexed.is_empty())),
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
@@ -892,7 +899,7 @@ impl HostPipeline {
         if g.topology.0 == RECTANGLES {
             let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
             let vs = &stages[0].0.translated()?.host.dxil;
-            match simone_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            match simone_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..]), &stages[0].0.container) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }

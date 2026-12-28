@@ -111,7 +111,7 @@ fn normalized_quotients_are_nearest_for_every_code() {
 }
 
 #[cfg(windows)]
-mod gpu {
+pub(super) mod gpu {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -122,6 +122,26 @@ mod gpu {
     use super::super::{HostShader, lower, validator};
     use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
     use crate::{io, ir, resource, structure};
+
+    /// With the test program linked with these two exported, and the Agility SDK's
+    /// `D3D12Core.dll` in `D3D12\` beside it, the tests run on Windows 10 too (its own
+    /// Direct3D 12 stops at shader model 6.5):
+    /// `cargo rustc -p simone-shader --lib --profile test -- -C link-arg=/EXPORT:D3D12SDKVersion,DATA
+    /// -C link-arg=/EXPORT:D3D12SDKPath,DATA`, then the program it made.
+    #[used]
+    #[unsafe(no_mangle)]
+    #[allow(non_upper_case_globals)]
+    pub static D3D12SDKVersion: u32 = 620;
+
+    /// See [`D3D12SDKVersion`].
+    #[repr(transparent)]
+    pub struct SdkPath(*const std::ffi::c_char);
+    // SAFETY: a constant string.
+    unsafe impl Sync for SdkPath {}
+    #[used]
+    #[unsafe(no_mangle)]
+    #[allow(non_upper_case_globals)]
+    pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr());
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
@@ -182,7 +202,7 @@ mod gpu {
     /// `s0..s3` (copied to `v1..v4`), the descriptor of a raw buffer from a
     /// table (user data `s4`) in `s[8:11]`; runs `body`, then stores `v0` to
     /// byte 0 of the buffer. Translated, and validated where `dxil.dll` is.
-    fn build_valu_cs(body: &[u32]) -> HostShader {
+    pub(in super::super) fn build_valu_cs(body: &[u32]) -> HostShader {
         build_cs(body, false)
     }
 
@@ -369,9 +389,9 @@ mod gpu {
 
     /// One GPU test at a time (several at once on WARP have hung or
     /// crashed the test process in cool_fox's runs).
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(in super::super) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn device(warp: bool) -> Result<Host, String> {
+    pub(in super::super) fn device(warp: bool) -> Result<Host, String> {
         let err = |e: windows::core::Error| e.message().to_string();
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
@@ -402,7 +422,7 @@ mod gpu {
         }
     }
 
-    fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+    pub(in super::super) fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
         let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -426,7 +446,7 @@ mod gpu {
         r.expect("a buffer")
     }
 
-    fn transition(r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+    pub(in super::super) fn transition(r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
         D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -629,7 +649,7 @@ mod gpu {
 
     /// [`run`] on the hardware adapter and WARP (those there are), checking
     /// each result with `check(backend, case, result)`.
-    fn run_cases(shader: &HostShader, cases: &[[u32; 4]], check: impl FnMut(&str, [u32; 4], u32)) {
+    pub(in super::super) fn run_cases(shader: &HostShader, cases: &[[u32; 4]], check: impl FnMut(&str, [u32; 4], u32)) {
         run_cases_with(shader, cases, None, check);
     }
 

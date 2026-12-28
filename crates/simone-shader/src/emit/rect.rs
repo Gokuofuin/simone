@@ -21,14 +21,18 @@
 //! Flat values are the first vertex's: both triangles start with it (the
 //! halves on either side of the diagonal through it, turning as the three
 //! vertices do), which is the vertex the host takes a flat input from, and
-//! the fourth vertex's integer outputs are the first vertex's.
+//! the fourth vertex's integer outputs are the first vertex's. The 16-bit
+//! outputs that travel two to an integer dword (`packed_outputs`) are floats
+//! all the same: the fourth vertex's halves are continued as floats and
+//! rounded to halves, to nearest even.
 //!
 //! shortcut: that the console takes a rectangle's flat values from its
 //! first vertex follows from the hardware's provoking-vertex setting for
 //! triangles; it is not measured on a rectangle.
 
-use super::bitcode::{Attr, Bin, Term, V, pred};
+use super::bitcode::{Attr, Bin, Cast, Term, V, pred};
 use super::container::SigElement;
+use super::lower::packed_outputs;
 use super::shader::{Geometry, Shader};
 use crate::ShaderError;
 use crate::dxbc::{Container, FourCC};
@@ -46,8 +50,9 @@ const MAX_SCALARS: u32 = 1024;
 /// inputs and outputs are the vertex shader's outputs, register for
 /// register, so it links with both. A pixel shader that declares a
 /// primitive id gets the rectangle's number, which the host leaves to the
-/// geometry stage when there is one.
-pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
+/// geometry stage when there is one. `title` is the console container `vs`
+/// was translated from: it says which integer outputs are packed halves.
+pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>, title: &[u8]) -> Result<Vec<u8>, ShaderError> {
     let sig = |dxil: &[u8], fourcc| -> Result<Vec<SigElement>, ShaderError> {
         let c = Container::parse(dxil)?;
         match c.part(fourcc) {
@@ -60,12 +65,17 @@ pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError
         Some(ps) => sig(ps, FourCC::ISG1)?,
         None => Vec::new(),
     };
-    build(outputs, &wanted)
+    let halves = if packed_outputs() { sig(title, FourCC::OSG1)? } else { Vec::new() };
+    build(outputs, &wanted, &halves)
 }
 
-/// [`rect_list_gs`] from the vertex shader's outputs and the pixel
-/// shader's inputs.
-fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
+/// [`rect_list_gs`] from the vertex shader's outputs, the pixel shader's
+/// inputs and the title's outputs, whose 16-bit elements travel packed.
+fn build(
+    mut outputs: Vec<SigElement>,
+    ps_inputs: &[SigElement],
+    title: &[SigElement],
+) -> Result<Vec<u8>, ShaderError> {
     let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
     if outputs.iter().any(|e| e.row.is_none()) {
         return Err(unsupported("a rectangle list output without a register"));
@@ -175,7 +185,11 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     // What the six emitted vertices carry: [element][column][vertex].
     let mut emitted: Vec<Vec<[V; 6]>> = Vec::new();
     for (id, columns) in corners.iter().enumerate() {
-        let float = s.inputs[id].comp == 9;
+        let e = &s.inputs[id];
+        let float = e.comp == 9;
+        let packed = title.iter().any(|t| {
+            t.half && t.kind == 0 && e.kind == 0 && e.comp == 5 && (t.row, t.col) == (e.row, e.col)
+        });
         let mut out = Vec::new();
         for &[p0, p1, p2] in columns {
             // The fourth vertex: `a + b - corner`. Integers (flat), and
@@ -190,6 +204,21 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
                     let sum = s.m.bin(b, Bin::Add, a, c);
                     let opposite = s.m.bin(b, Bin::Sub, sum, at);
                     fourth = s.m.select(b, corner[k], opposite, fourth);
+                }
+            } else if packed {
+                let halves = [p0, p1, p2].map(|p| [s.half_of(b, p, false), s.half_of(b, p, true)]);
+                for (k, at) in corner.iter().enumerate() {
+                    let (a, c) = (halves[(k + 1) % 3], halves[(k + 2) % 3]);
+                    let [low, high] = [0, 1].map(|h| {
+                        let sum = s.m.bin(b, Bin::Add, a[h], c[h]);
+                        let opposite = s.m.bin(b, Bin::Sub, sum, halves[k][h]);
+                        let bits = s.m.cast(b, Cast::Bitcast, opposite, s.t.i32);
+                        s.f16_nearest(b, bits)
+                    });
+                    let k16 = s.m.i32(16);
+                    let high = s.m.bin(b, Bin::Shl, high, k16);
+                    let dword = s.m.bin(b, Bin::Or, low, high);
+                    fourth = s.m.select(b, *at, dword, fourth);
                 }
             }
             // Corner first: (v0, v1, v3), (v0, v3, v2). Second: (v0, v1,

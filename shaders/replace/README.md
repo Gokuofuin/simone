@@ -144,7 +144,8 @@ samplers from the console's sampler words. One the translation uses for comparis
   with another. Host waves are 32 lanes on this card; `[WaveSize(64)]` needs a host that supports it.
 - **Vertex, pixel, mesh.** The signatures must be the translated program's: the same semantics, indices,
   registers, masks and component types (the input layout and the other stage are the title's and the
-  translator's). Pixel outputs are plain 32-bit values. A mesh program keeps the console's lanes per group,
+  translator's). With `SIMONE_PACKED_OUTPUTS=1` a replacement of a program with 16-bit values between the
+  stages is refused, because its signature has the old layout. Pixel outputs are plain 32-bit values. A mesh program keeps the console's lanes per group,
   its vertex and primitive maxima, triangles; the host draws `DispatchMesh(x, 1, 1)`. A mismatch shows as
   "host pipeline refused" after the "shader replaced" line.
 

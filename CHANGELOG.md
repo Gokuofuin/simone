@@ -9,6 +9,80 @@ Shader recompile: yes. Every translated shader is built again after this change 
 minutes at the next start). The shader fixes below cause it. The CVV option under Added needs no shader recompile.
 
 ### Added
+- A switch that leaves out copies of depth textures that no program reads (`SIMONE_TWIN_FILL`, off
+  by default). The title writes the shadow maps of the local lights from a compute program. For this,
+  simone keeps a colour twin of each map, and it gave the twin the content of the map before each
+  program. But the program of the title writes each texel of the map, so nothing sees that content.
+  With `SIMONE_TWIN_FILL=1` the copy waits until the next program is known, and it is left out if that
+  program writes all of the map. The copies from the twins to the maps stay. Two game runs with
+  `check`, in a room and at a street at night, compared 9.2 billion texels and found no texel that
+  the program did not write. Measured on an RTX 4060 in turns: 0.04 ms less card time in each frame by
+  day, and 0.08 ms less at a street at night. No shader recompile.
+- A switch that removes one copy of the full picture from each frame with DLSS (`SIMONE_NIS_DIRECT`,
+  off by default). DLSS has no sharpness control, so simone sharpens its picture with NVIDIA Image
+  Scaling. Without the switch, simone first copies the picture of DLSS into a texture of its own.
+  With `SIMONE_NIS_DIRECT=1`, DLSS writes into that texture, and the sharpen pass writes the output
+  of the title from it. If the sharpen pass cannot use the direct way, simone copies as before.
+  `turns` compares both ways in one run. Measured on an RTX 4060 in turns: the pass takes 0.14 ms in
+  place of 0.22 ms. No shader recompile.
+- Two switches for the two long frames after a load (both off by default). Measured in 8 loads: the
+  longest frame at the start of the world is 0.8 to 1.3 s in place of 2.3 s. The first long frame
+  (about 1.9 s) holds the first pass over the buffer views of the descriptor heap. The pass makes
+  about 5,900 card buffers one after another, and most of the time the thread waits for them. With
+  `SIMONE_COPY_STOCK=1` a service thread makes these buffers while the world loads, and the pass
+  takes them. The buffers have the same description and hold zeros, as before. The second long frame
+  (0.24 to 0.48 s, about 10 s later) is one more pass over all views. The title made more than 4,096
+  changes of host copies between two frames, and the log of the changes lost some.
+  `SIMONE_HEAP_CHANGE_LOG=65536` makes the log longer, so the pass looks only at the views that
+  something named. No shader recompile.
+- A line in the log for each pass over the buffer views that takes 50 ms or more ("heap buffer views:
+  a long pass over"). It gives the cause (the first pass, or the log that was too short, with its
+  count and its limit), the views, the host copies, their MB and the time. It is always on.
+- A shorter hold at the menu while simone prepares the pipelines. Three changes, each with its own
+  switch. An index file names the blob of each listed pipeline (`SIMONE_PIPELINE_INDEX`, on by
+  default). simone does not read the shaders of a pipeline that has its blob on the drive. Before,
+  it read them for about 98,000 of 102,865 pipelines only to find the name of the blob. One worker
+  at the lowest priority reads them after the hold and checks the index. A missing, damaged or old
+  index gives the start as it was before. The first start of a new build has no index and writes
+  it. The work on the list starts when the graphics device is made, about 2.7 s earlier
+  (`SIMONE_PIPELINE_EARLY`, on by default). The wait on the empty queue at the end is 250 ms in
+  place of 3 s if the list names each pipeline of the title (`SIMONE_PIPELINE_HOLD_EMPTY_MS`). The
+  new log line `pipelines: the hold in parts` gives the counts and the seconds of each part. Measured
+  with warm files: 8 to 11.5 s in place of 22.6 s. No shader recompile.
+- A switch that takes the copies of textures for the processor off the graphics queue
+  (`SIMONE_READBACK_QUEUE`, off by default). The processor of the title reads the height fields of the
+  water that the card computes. simone copied them across the PCIe bus on the graphics queue, which
+  took 0.38 ms of each frame at a street at night. With `SIMONE_READBACK_QUEUE=1` the graphics queue
+  makes a fast copy in the card's memory, and a copy queue does the slow part beside the next work.
+  The title still gets no fence value before its bytes are there. In a test on the card, 3.67 MB held
+  the graphics queue for 0.275 ms before and for 0.039 ms with the switch, with the same bytes. In
+  the game at a street at night, the switch took 0.28 ms of card time off each frame. The frame rate
+  did not change. `turns` compares both ways in one run. No shader recompile.
+- A switch for the values between the shader stages (`SIMONE_PACKED_OUTPUTS`, off by default). The
+  title packs two 16-bit values in one 32-bit output of its mesh and vertex programs. The translator
+  gave each of them a 32-bit float of its own. The outputs of one mesh group were then too large for
+  the output memory of the card, and the groups waited for each other. With the switch the translator
+  keeps the packed form. The pixel program reads the packed values of the three vertices and weighs
+  them with the barycentrics. The values of the vertices are the same bits. An interpolated value can
+  differ by one step of a 16-bit float. A test in the lab, with changed programs and without this
+  switch, made the mesh passes of a heavy stand 31 % shorter (7.29 ms to 5.06 ms on an RTX 4060 8 GB).
+  In the game, the
+  switch made the main mesh pass 17 % shorter beside a parked car (2.96 ms to 2.45 ms, one run each).
+  The pictures were correct. The frame rate did not change there. At a
+  street at night, this switch and `SIMONE_FAR_LOD=40:4` together made the card time of a frame 9 %
+  shorter (33.9 ms to 30.9 ms, one run each). The switch also uses a shorter round to 16-bit floats with the same results. A card without barycentrics keeps
+  the old form. A replacement shader with 16-bit inputs or outputs between the stages is not used
+  with the switch on. The change builds all shaders again once, also with the switch off. A change of
+  the switch does so too, and the shaders of both forms stay in the cache.
+- A test switch for simpler models far from the camera (`SIMONE_FAR_LOD=<start m>:<factor>`, off by
+  default). Up to the start the title chooses the detail level of a model as before. Past the start,
+  each metre counts `factor` times. The near objects keep their detail, which `SIMONE_LOD_SCALE` and
+  a `vehicle_lod_bias` below 0 do not do. With `vehicle_lod_bias` at 0 or higher, the near cars get
+  their full detail back. Three more switches help a test: `SIMONE_FAR_LOD_TURNS` (on and off in
+  turns), `SIMONE_FAR_LOD_COUNT` (the chosen levels by distance, once a minute) and
+  `SIMONE_FAR_LOD_SHADOW` (one level simpler in the shadows). At a heavy stand the card time of a
+  frame was 0.55 ms shorter with `40:2`. The pictures showed no difference with `40:4`. Game build
+  1.0.2.1 only. No shader recompile.
 - A test switch for the job threads of the title (`SIMONE_JOB_PRIORITY=normal`, off by default). The
   title asks the highest priority for 14 threads (13 of them are its job workers), and the cap of
   simone holds them at above normal. With the switch they run at normal, beside the record threads
@@ -17,6 +91,15 @@ minutes at the next start). The shader fixes below cause it. The CVV option unde
   the mean frame was 1.2 ms shorter with the switch (36.8 against 38.0 ms). In a drive no gain was
   shown: all processors stay busy, and then the job threads wait in place of the record threads. No
   shader recompile.
+- A switch that draws half of the shadow maps of the local lights each frame
+  (`SIMONE_SHADOW_HALF`, off by default). The title draws the things that move into the map of each
+  light in each frame. With `SIMONE_SHADOW_HALF=1`, simone leaves out these draws for each map in
+  every second frame and puts back the last ones. A light that moves is drawn at once. Measured on
+  an RTX 4060 at a street by day: 0.39 ms less card time and 386 fewer host draws a frame. The
+  shadow of a moving thing near a lamp is one frame late in every second frame. At a street
+  at night the switch holds no map. The shadow maps there have one slice and a different view. A hold
+  of these maps would save about 0.03 ms a frame, thus simone draws them in each frame. This
+  switch does not need a shader recompile.
 - The INFO line `ordering points a frame` now ends with the time a frame in which the graphics queue
   stands at a wait for the copy queue. The number is an upper bound. The adaptive frame cap does not
   use it.

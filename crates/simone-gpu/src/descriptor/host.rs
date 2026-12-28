@@ -2212,10 +2212,17 @@ impl HostHeap {
                     super::stated_late(texture);
                 }
             }
-            if crate::cardzones::times() {
+            if for_draw || crate::cardzones::times() {
                 MAKINGS_HERE.set(MAKINGS_HERE.get() + 1);
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            // Its copy is made at a draw's first look: the buffer for it can
+            // be made before (`crate::copystock`).
+            if later && view.is_buffer() && crate::copystock::noting()
+                && let Some(named) = buffer_named(&view)
+            {
+                crate::copystock::note(named);
+            }
             self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
@@ -2578,11 +2585,28 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
         }
         // The resource description's width, cut to the buffer it pads
         // (`crate::shadow::view_extent`).
+        View::Placed(..) => {
+            let (base, width, read_end) = buffer_named(view)?;
+            Some((base, crate::shadow::view_extent(base, width, read_end)))
+        }
+        _ => None,
+    }
+}
+
+/// The buffer the record of buffer view `view` names, with no look at the
+/// table of title buffers: its address and bytes, and where what the view
+/// reads of it ends.
+fn buffer_named(view: &View) -> Option<(u64, u64, u64)> {
+    match view {
+        View::Shader(r, Some(_)) | View::Unordered(r, _, Some(_)) => {
+            let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+            Some((data as u64, len, (data as u64).saturating_add(len)))
+        }
         View::Placed(_, resource, desc) if resource[0] == 1 => {
             let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
             let read_end = buffer_range(view).map_or(base.saturating_add(width), |(at, len)| at.saturating_add(len));
-            Some((base, crate::shadow::view_extent(base, width, read_end)))
+            Some((base, width, read_end))
         }
         _ => None,
     }

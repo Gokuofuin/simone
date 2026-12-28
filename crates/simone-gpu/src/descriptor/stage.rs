@@ -143,9 +143,10 @@ const SWEEP_FRAMES: u64 = 4;
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
 const FRAMED_MOST: usize = 1 << 15;
-/// Changes of host copies kept for those that ask what was told since a
-/// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
+/// How many of the last changes of host copies [`met_since`] looks at, and
+/// the least the log keeps. For [`changes_in`] it keeps as many as
+/// `crate::perf_flags::heap_change_log` says.
+const LOG: usize = crate::perf_flags::CHANGE_LOG_LEAST;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -575,9 +576,36 @@ impl Drop for Live {
 }
 
 /// Changes of the host copies buffer views find by address: a count, and
-/// the last [`LOG`] of them as (count after it, start, end).
+/// the last of them ([`LOG`] or more) as (count after it, start, end).
 static SEQ: AtomicU64 = AtomicU64::new(0);
-static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
+static CHANGES: Mutex<Changes> = Mutex::new(VecDeque::new());
+
+/// The log of [`CHANGES`]: its counts follow one another with none left out.
+type Changes = VecDeque<(u64, u64, u64)>;
+
+/// Puts `change` into `log`, which keeps the last `most`.
+fn log_change(log: &mut Changes, change: (u64, u64, u64), most: usize) {
+    while log.len() >= most {
+        log.pop_front();
+    }
+    log.push_back(change);
+}
+
+/// [`changes_in`] of `log`.
+fn changes_of(log: &Changes, after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
+    if log.front().is_none_or(|c| c.0 > after + 1) {
+        return None;
+    }
+    Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+}
+
+/// [`met_since`] of `log`: with more than [`LOG`] changes after `stamp` it
+/// is true, however many the log keeps (the look at them is made under the
+/// log's lock, for each view that asks).
+fn met_in(log: &Changes, stamp: u64, (start, end): (u64, u64)) -> bool {
+    log.back().is_some_and(|c| c.0 > stamp + LOG as u64)
+        || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+}
 
 /// The host copy that answers for addresses in `[start, end)` may be
 /// another from now on (`crate::shadow`): the staged buffer views there
@@ -589,15 +617,13 @@ pub(crate) fn changed(start: u64, end: u64) {
     if end <= start {
         return;
     }
+    let most = crate::perf_flags::heap_change_log();
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back((seq, start, end));
+        log_change(&mut log, (seq, start, end), most);
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
@@ -707,11 +733,7 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if upto <= after {
         return Some(Vec::new());
     }
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|c| c.0 > after + 1) {
-        return None;
-    }
-    Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+    changes_of(&CHANGES.lock().unwrap_or_else(|e| e.into_inner()), after, upto)
 }
 
 /// A buffer view's host copy as `super::host::buffer_copy` resolved it: the
@@ -724,11 +746,10 @@ pub(crate) type Resolved = (Arc<crate::shadow::Shadow>, u64, u64);
 /// the view answers: a change that meets the range is told at its event.
 pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (u64, u64));
 
-/// Whether a change told after `stamp` met `[start, end)`; true too if the
-/// log no longer has them all.
-pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+/// Whether a change told after `stamp` met `range` (start, end); true too
+/// if more than [`LOG`] were told since.
+pub(crate) fn met_since(stamp: u64, range: (u64, u64)) -> bool {
+    met_in(&CHANGES.lock().unwrap_or_else(|e| e.into_inner()), stamp, range)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps
@@ -2552,4 +2573,64 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A log that keeps `most`, told of changes `1..=n`: change `i` is of
+    /// `[i * 16, i * 16 + 8)`.
+    fn log_of(n: u64, most: usize) -> Changes {
+        let mut log = Changes::new();
+        for i in 1..=n {
+            log_change(&mut log, (i, i * 16, i * 16 + 8), most);
+        }
+        log
+    }
+
+    #[test]
+    fn changes_between_two_asks_come_back_until_one_is_lost() {
+        let log = log_of(4096, 4096);
+        assert_eq!(changes_of(&log, 0, 4096).map(|c| c.len()), Some(4096));
+        // One more, and the asker that has seen none is told it lost some;
+        // one that saw the first has them all.
+        let log = log_of(4097, 4096);
+        assert_eq!(changes_of(&log, 0, 4097), None);
+        assert_eq!(changes_of(&log, 1, 4097).map(|c| c.len()), Some(4096));
+        // A longer log has them, to its own limit.
+        let log = log_of(11_400, 65_536);
+        assert_eq!(changes_of(&log, 0, 11_400).map(|c| c.len()), Some(11_400));
+        assert_eq!(changes_of(&log_of(65_537, 65_536), 0, 65_537), None);
+    }
+
+    #[test]
+    fn a_change_told_while_a_pass_runs_comes_at_the_next() {
+        let mut log = log_of(3, 8);
+        // The pass read the count 3 before it looked; change 4 comes then.
+        log_change(&mut log, (4, 0x100, 0x200), 8);
+        assert_eq!(changes_of(&log, 1, 3), Some(vec![(48, 56), (32, 40)]));
+        assert_eq!(changes_of(&log, 3, 4), Some(vec![(0x100, 0x200)]));
+        // The ask that found nothing new names nothing.
+        assert_eq!(changes_of(&log, 4, 4), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_longer_log_leaves_what_a_kept_view_is_told() {
+        // As it was with the log of `LOG`: true where the log had lost some.
+        let before = |log: &Changes, stamp: u64, (start, end): (u64, u64)| {
+            log.front().is_some_and(|c| c.0 > stamp + 1)
+                || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+        };
+        for n in [0, 1, 4095, 4096, 4097, 9000] {
+            let (short, long) = (log_of(n, LOG), log_of(n, 65_536));
+            for stamp in [0, 1, 2, n.saturating_sub(4097), n.saturating_sub(4096), n.saturating_sub(1), n] {
+                for range in [(16, 24), (n * 16, n * 16 + 1), (n * 16 + 8, n * 16 + 16), (1 << 40, 1 << 41)] {
+                    let told = before(&short, stamp, range);
+                    assert_eq!(met_in(&short, stamp, range), told, "{n} {stamp} {range:?}");
+                    assert_eq!(met_in(&long, stamp, range), told, "{n} {stamp} {range:?}");
+                }
+            }
+        }
+    }
 }

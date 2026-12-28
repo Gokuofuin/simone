@@ -3082,3 +3082,564 @@ pub fn detail(blake3_hex: &str, base: usize) {
         );
     }
 }
+
+/// The title's function that picks the level of a model by its distance
+/// (`simone_game::hooks::FarLod::level`). The arguments go through as whole
+/// registers and stack slots, so no bit of them changes; `distance` is the
+/// f32 in the low half of the seventh.
+type LodLevel = extern "system" fn(*mut u32, *mut i32, u64, u64, u64, u64, u64, u64, u64, u64);
+/// The function that ends a fade (`FarLod::fade_end`), in the same way:
+/// the fifth argument is the phase, the sixth the shift, the seventh the
+/// mark against a step.
+type FadeEnd = extern "system" fn(*mut u32, *mut i32, u64, u64, u64, u64, u64, u64);
+
+/// The four functions as they were, and the address of the getter of a
+/// model's group.
+static LOD_LEVEL: AtomicUsize = AtomicUsize::new(0);
+static LOD_PHASE_SHIFT: AtomicUsize = AtomicUsize::new(0);
+static LOD_FADE_END: AtomicUsize = AtomicUsize::new(0);
+static LOD_VEHICLE: AtomicUsize = AtomicUsize::new(0);
+static LOD_MODEL_GROUP: AtomicUsize = AtomicUsize::new(0);
+
+/// A model group's four levels (pointers) and switch distances (f32).
+const GROUP_LEVELS: usize = 0x50;
+const GROUP_DISTANCES: usize = 0x70;
+
+fn lod_level_original() -> LodLevel {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    unsafe { std::mem::transmute(LOD_LEVEL.load(Ordering::Acquire)) }
+}
+
+/// The seventh argument with the layer's distance in place of the title's.
+fn far_distance(slot: u64) -> u64 {
+    let far = simone_hle::farlod::distance(f32::from_bits(slot as u32));
+    (slot & !0xFFFF_FFFF) | u64::from(far.to_bits())
+}
+
+/// In place of the title's level function (`SIMONE_FAR_LOD`): the function
+/// with the distance of the curve. Runs for each object of each view on
+/// the title's threads: two loads, a compare and the call.
+#[allow(clippy::too_many_arguments)]
+extern "system" fn lod_level(
+    level: *mut u32,
+    fade: *mut i32,
+    group: u64,
+    flags: u64,
+    shift: u64,
+    highest: u64,
+    distance: u64,
+    lowest: u64,
+    force: u64,
+    scale: u64,
+) {
+    let original = lod_level_original();
+    let distance = far_distance(distance);
+    original(
+        level, fade, group, flags, shift, highest, distance, lowest, force, scale,
+    );
+}
+
+/// The same with the count (`SIMONE_FAR_LOD_COUNT`). When the curve changed
+/// the distance, a second call with the title's own distance, into results
+/// of ours, gives the level that the title would have picked (the function
+/// writes nothing else).
+#[allow(clippy::too_many_arguments)]
+extern "system" fn lod_level_counted(
+    level: *mut u32,
+    fade: *mut i32,
+    group: u64,
+    flags: u64,
+    shift: u64,
+    highest: u64,
+    distance: u64,
+    lowest: u64,
+    force: u64,
+    scale: u64,
+) {
+    let original = lod_level_original();
+    let far = far_distance(distance);
+    // SAFETY: the caller's result, which the function reads and writes too.
+    let before = unsafe { level.read() };
+    original(
+        level, fade, group, flags, shift, highest, far, lowest, force, scale,
+    );
+    // SAFETY: as above.
+    let picked = unsafe { level.read() };
+    let mut title = picked;
+    if far != distance {
+        let mut no_fade = -1;
+        title = before;
+        original(
+            &mut title,
+            &mut no_fade,
+            group,
+            flags,
+            shift,
+            highest,
+            distance,
+            lowest,
+            force,
+            scale,
+        );
+    }
+    simone_hle::farlod::picked(f32::from_bits(distance as u32), picked, title);
+}
+
+/// The phase that the title asks its phase table for.
+extern "system" fn lod_phase(phase: u32) {
+    simone_hle::farlod::asked_phase(phase);
+}
+
+/// In place of the title's getter of a phase's shift, only with the count.
+/// It has about 520 callers, so nobody checked what each of them keeps in
+/// which register: all that a function may change are kept over
+/// [`lod_phase`], then the getter runs as it was.
+#[unsafe(naked)]
+extern "C" fn lod_phase_shift() {
+    core::arch::naked_asm!(
+        "pushfq",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "sub rsp, 0x88",
+        "movups [rsp + 0x20], xmm0",
+        "movups [rsp + 0x30], xmm1",
+        "movups [rsp + 0x40], xmm2",
+        "movups [rsp + 0x50], xmm3",
+        "movups [rsp + 0x60], xmm4",
+        "movups [rsp + 0x70], xmm5",
+        "mov ecx, edx",
+        "call {phase}",
+        "movups xmm0, [rsp + 0x20]",
+        "movups xmm1, [rsp + 0x30]",
+        "movups xmm2, [rsp + 0x40]",
+        "movups xmm3, [rsp + 0x50]",
+        "movups xmm4, [rsp + 0x60]",
+        "movups xmm5, [rsp + 0x70]",
+        "add rsp, 0x88",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "popfq",
+        "jmp qword ptr [rip + {original}]",
+        phase = sym lod_phase,
+        original = sym LOD_PHASE_SHIFT,
+    )
+}
+
+/// In place of the function that ends a fade between two levels: the
+/// function, then with `SIMONE_FAR_LOD_SHADOW` the next level in a shadow
+/// phase, unless the function took it already. With the count, its phase
+/// is the one that the last pick was for.
+#[allow(clippy::too_many_arguments)]
+extern "system" fn lod_fade_end(
+    level: *mut u32,
+    fade: *mut i32,
+    group: u64,
+    flags: u64,
+    phase: u64,
+    shift: u64,
+    held: u64,
+    opacity: u64,
+) {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: FadeEnd = unsafe { std::mem::transmute(LOD_FADE_END.load(Ordering::Acquire)) };
+    // SAFETY: the caller's level, which the function reads and writes too.
+    let before = unsafe { level.read() };
+    original(level, fade, group, flags, phase, shift, held, opacity);
+    let wanted = simone_hle::farlod::wanted();
+    if wanted.count {
+        simone_hle::farlod::confirmed_phase(phase as u32);
+    }
+    // SAFETY: the same level; the group is the one that the title's
+    // function reads its levels from, and `shadow_step` keeps the index
+    // within its four pointers.
+    unsafe {
+        let now = level.read();
+        if wanted.shadow
+            && now == before
+            && simone_hle::farlod::shadow_step(
+                phase as u32,
+                flags as u32,
+                shift as u32,
+                held as u8 != 0,
+                now,
+            )
+            && lod_group_level(group as usize, now as usize + 1) != 0
+        {
+            level.write(now + 1);
+            // No fade: this level alone.
+            fade.write(-1);
+            simone_hle::farlod::shadow_stepped();
+        }
+    }
+}
+
+/// The pointer to a level of a model group, 0 for one it does not have.
+///
+/// # Safety
+/// `group` is a model group of the title and `level` is below 4.
+unsafe fn lod_group_level(group: usize, level: usize) -> usize {
+    // SAFETY: by contract.
+    unsafe { ((group + GROUP_LEVELS) as *const usize).add(level).read() }
+}
+
+/// In place of the set-up of a vehicle model, only with the count: the
+/// function, then a line with the switch distances that it gave to the
+/// model, for the first models.
+extern "system" fn lod_vehicle(record: usize, argument: u64) -> u64 {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(usize, u64) -> u64 =
+        unsafe { std::mem::transmute(LOD_VEHICLE.load(Ordering::Acquire)) };
+    let result = original(record, argument);
+    // SAFETY: the title's getter, which the set-up calls for this record too.
+    let group_of: extern "system" fn(usize) -> usize =
+        unsafe { std::mem::transmute(LOD_MODEL_GROUP.load(Ordering::Acquire)) };
+    let group = group_of(record);
+    if group != 0
+        && let Some(n) = simone_hle::farlod::new_model(record)
+    {
+        // SAFETY: the record and the group that the set-up just read and
+        // wrote, on this thread.
+        let (base, switch, levels) = unsafe {
+            (
+                ((record + 0x100) as *const [f32; 6]).read_unaligned(),
+                ((group + GROUP_DISTANCES) as *const [f32; 4]).read_unaligned(),
+                [0, 1, 2, 3].map(|l| lod_group_level(group, l) != 0),
+            )
+        };
+        tracing::info!(
+            "far lod count: vehicle model {n}: switch distances {switch:?} m, levels {levels:?}, \
+             base distances {base:?}"
+        );
+    }
+    result
+}
+
+/// Places the hooks of the far detail switches in the image at `base`
+/// (`simone_hle::farlod`): none if no switch is set, and none (with a line
+/// that says so) if it is not a build we have them for. Call before the
+/// title runs.
+pub fn far_lod(blake3_hex: &str, base: usize) {
+    use simone_hle::farlod::FAR_LOD;
+    let wanted = simone_hle::farlod::wanted();
+    if !wanted.any() {
+        return;
+    }
+    let Some(d) = simone_game::hooks::hooks(blake3_hex).and_then(|h| h.far_lod.as_ref()) else {
+        tracing::warn!("hook: none for this build (far detail): the {FAR_LOD} switches do nothing");
+        return;
+    };
+    let place =
+        |what: &str, f: &simone_game::hooks::Function, hook: usize, original: &AtomicUsize| {
+            // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+            // code runs yet; each hook has its function's signature or keeps every register.
+            let placed = unsafe {
+                simone_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original)
+            };
+            match &placed {
+                Ok(()) => tracing::debug!("hook: {what} at title+{:#x} ({FAR_LOD})", f.rva),
+                Err(e) => tracing::warn!(
+                    "hook: {what} at title+{:#x} not placed: {e} ({FAR_LOD})",
+                    f.rva
+                ),
+            }
+            placed.is_ok()
+        };
+    if wanted.curve.is_some() || wanted.count {
+        let hook = if wanted.count {
+            lod_level_counted as *const ()
+        } else {
+            lod_level as *const ()
+        };
+        if !place(
+            "the choice of a model's level",
+            &d.level,
+            hook as usize,
+            &LOD_LEVEL,
+        ) {
+            tracing::warn!("far lod: the {FAR_LOD} switches do nothing in this run");
+            return;
+        }
+    }
+    let shadow = (wanted.count || wanted.shadow)
+        && place(
+            "the end of a fade",
+            &d.fade_end,
+            lod_fade_end as *const () as usize,
+            &LOD_FADE_END,
+        );
+    if wanted.count {
+        LOD_MODEL_GROUP.store(base + d.model_group, Ordering::Release);
+        let hook = lod_phase_shift as *const () as usize;
+        place(
+            "the shift of a phase",
+            &d.phase_shift,
+            hook,
+            &LOD_PHASE_SHIFT,
+        );
+        let hook = lod_vehicle as *const () as usize;
+        place(
+            "the set-up of a vehicle model",
+            &d.vehicle_set_up,
+            hook,
+            &LOD_VEHICLE,
+        );
+    }
+    simone_hle::farlod::begin(wanted);
+    let curve = wanted
+        .curve
+        .map_or("the title's own distances".to_owned(), |c| {
+            format!("past {} m a metre counts {} times", c.start, c.factor)
+        });
+    println!(
+        "far lod        {curve} for the choice of a model's level; turns {:?}, count {}, simpler \
+         shadows {}",
+        wanted.turns,
+        wanted.count,
+        wanted.shadow && shadow
+    );
+}
+
+#[cfg(test)]
+mod far_lod_tests {
+    use super::*;
+    use simone_hle::farlod::{Curve, Wanted, begin};
+
+    fn table() -> simone_game::hooks::FarLod {
+        simone_game::hooks::hooks(
+            "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+        )
+        .and_then(|h| h.far_lod)
+        .expect("the build's entry")
+    }
+
+    /// What the stand-in for the title's function got: the slots of its
+    /// arguments as it reads them from its own frame.
+    #[repr(C)]
+    #[derive(Debug, Default, PartialEq, Clone, Copy)]
+    struct Got {
+        shift: u32,
+        highest: u32,
+        distance: f32,
+        lowest: u32,
+        force: u32,
+        scale: f32,
+        flags: u32,
+    }
+
+    /// A stand-in for the title's level function: the same seven pushes and
+    /// frame, and the same offsets of the stack arguments. It notes them in
+    /// the group (r8), and its level is the distance as a whole number.
+    #[unsafe(naked)]
+    #[allow(clippy::too_many_arguments)]
+    extern "system" fn stand_in(
+        _level: *mut u32,
+        _fade: *mut i32,
+        _group: u64,
+        _flags: u64,
+        _shift: u64,
+        _highest: u64,
+        _distance: u64,
+        _lowest: u64,
+        _force: u64,
+        _scale: u64,
+    ) {
+        core::arch::naked_asm!(
+            // (as the title's assembler wrote them)
+            ".byte 0x41, 0x57, 0x41, 0x56, 0x41, 0x54",
+            "push rsi",
+            "push rdi",
+            "push rbp",
+            "push rbx",
+            "sub rsp, 0x50",
+            "mov eax, [rsp + 0xb0]",
+            "mov [r8], eax",
+            "mov eax, [rsp + 0xb8]",
+            "mov [r8 + 4], eax",
+            "movss xmm0, dword ptr [rsp + 0xc0]",
+            "movss dword ptr [r8 + 8], xmm0",
+            "mov eax, [rsp + 0xc8]",
+            "mov [r8 + 12], eax",
+            "movzx eax, byte ptr [rsp + 0xd0]",
+            "mov [r8 + 16], eax",
+            "mov eax, [rsp + 0xd8]",
+            "mov [r8 + 20], eax",
+            "mov [r8 + 24], r9d",
+            "cvttss2si eax, xmm0",
+            "mov [rcx], eax",
+            "mov dword ptr [rdx], 7",
+            "add rsp, 0x50",
+            "pop rbx",
+            "pop rbp",
+            "pop rdi",
+            "pop rsi",
+            "pop r12",
+            "pop r14",
+            "pop r15",
+            "ret",
+        )
+    }
+
+    /// The whole way of a call: a caller with the title's signature, the
+    /// jump over the entry, the hook, the moved pushes and the rest of the
+    /// function. Each argument must arrive in its slot, with only the
+    /// distance changed. (One test for the statics of the hook.)
+    #[test]
+    fn the_level_hook_gives_every_argument_on_and_changes_only_the_distance() {
+        let entry = table().level.entry;
+        let call = |distance: f32| {
+            let mut got = Got::default();
+            let (mut level, mut fade) = (u32::MAX, i32::MAX);
+            // Dirt in the upper halves, as the title's caller leaves it.
+            let dirty = |low: u32| 0xDEAD_BEEF_0000_0000 | u64::from(low);
+            let function: LodLevel = std::hint::black_box(stand_in);
+            function(
+                &mut level,
+                &mut fade,
+                &mut got as *mut Got as u64,
+                dirty(0x7ABC),
+                dirty(6),
+                dirty(3),
+                dirty(distance.to_bits()),
+                dirty(1),
+                dirty(0xFFFF_FF01),
+                dirty(1.25f32.to_bits()),
+            );
+            (got, level, fade)
+        };
+        let want = |distance| Got {
+            shift: 6,
+            highest: 3,
+            distance,
+            lowest: 1,
+            force: 1,
+            scale: 1.25,
+            flags: 0x7ABC,
+        };
+        assert_eq!(call(90.0), (want(90.0), 90, 7), "before the hook");
+        let hook = lod_level as *const () as usize;
+        // SAFETY: a function of this test with whole pushes at its start; nothing else calls it.
+        unsafe {
+            simone_loader::detour(stand_in as *const () as usize, entry, &[], hook, &LOD_LEVEL)
+        }
+        .expect("the entry bytes of the table");
+        begin(Wanted::default());
+        assert_eq!(call(90.0), (want(90.0), 90, 7), "no curve");
+        let curve = Some(Curve {
+            start: 40.0,
+            factor: 2.0,
+        });
+        begin(Wanted {
+            curve,
+            ..Default::default()
+        });
+        assert_eq!(call(40.0), (want(40.0), 40, 7), "the start");
+        assert_eq!(call(90.0), (want(140.0), 140, 7), "past the start");
+        // The counted hook gives the same results to the title.
+        let mut got = Got::default();
+        let (mut level, mut fade) = (0, 0);
+        let distance = u64::from(90f32.to_bits());
+        let group = &mut got as *mut Got as u64;
+        lod_level_counted(
+            &mut level, &mut fade, group, 0x7ABC, 6, 3, distance, 1, 1, 0,
+        );
+        assert_eq!((level, fade), (140, 7));
+        assert_eq!(
+            got.distance, 90.0,
+            "the second call has the title's distance"
+        );
+        begin(Wanted::default());
+    }
+
+    /// The title's getter of a phase's shift, byte for byte.
+    #[unsafe(naked)]
+    extern "system" fn getter() {
+        core::arch::naked_asm!(".byte 0x89, 0xd0, 0x8b, 0x04, 0x81, 0xc3, 0xcc, 0xcc")
+    }
+
+    /// Calls `getter(table, phase)` with known values in the registers that
+    /// a function may change, and notes them after the call.
+    #[unsafe(naked)]
+    extern "system" fn probe(_table: *const u32, _phase: u64, _getter: usize, _out: *mut [u64; 9]) {
+        core::arch::naked_asm!(
+            "push rbx",
+            "push rsi",
+            "sub rsp, 0x28",
+            "mov rsi, r8",
+            "mov rbx, r9",
+            "mov r8d, 0x88",
+            "mov r9d, 0x99",
+            "mov r10d, 0xaa",
+            "mov r11d, 0xbb",
+            "movq xmm0, r8",
+            "movq xmm5, r11",
+            "call rsi",
+            "mov [rbx], rax",
+            "mov [rbx + 8], rcx",
+            "mov [rbx + 16], rdx",
+            "mov [rbx + 24], r8",
+            "mov [rbx + 32], r9",
+            "mov [rbx + 40], r10",
+            "mov [rbx + 48], r11",
+            "movq [rbx + 56], xmm0",
+            "movq [rbx + 64], xmm5",
+            "add rsp, 0x28",
+            "pop rsi",
+            "pop rbx",
+            "ret",
+        )
+    }
+
+    #[test]
+    fn the_phase_hook_keeps_every_register() {
+        let shifts = [0u32, 3, 6, 9];
+        let run = || {
+            let mut out = [0; 9];
+            probe(
+                shifts.as_ptr(),
+                2,
+                std::hint::black_box(getter as *const () as usize),
+                &mut out,
+            );
+            out
+        };
+        let before = run();
+        assert_eq!(
+            before,
+            [
+                6,
+                shifts.as_ptr() as u64,
+                2,
+                0x88,
+                0x99,
+                0xAA,
+                0xBB,
+                0x88,
+                0xBB
+            ]
+        );
+        let entry = table().phase_shift.entry;
+        let hook = lod_phase_shift as *const () as usize;
+        // SAFETY: a function of this test; the test of the table shows whole instructions.
+        unsafe {
+            simone_loader::detour(
+                getter as *const () as usize,
+                entry,
+                &[],
+                hook,
+                &LOD_PHASE_SHIFT,
+            )
+        }
+        .expect("the entry bytes of the table");
+        assert_eq!(run(), before);
+    }
+}

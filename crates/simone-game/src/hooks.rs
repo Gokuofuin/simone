@@ -1505,6 +1505,7 @@ pub struct Hooks {
     pub audio_output_return: Option<AudioOutputReturn>,
     pub first_person: Option<FirstPerson>,
     pub detail: Option<Detail>,
+    pub far_lod: Option<FarLod>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2291,6 +2292,33 @@ const HOOKS: &[Hooks] = &[Hooks {
             },
         ],
     }),
+    far_lod: Some(FarLod {
+        // push r15, r14, r12; four more pushes and the frame follow.
+        level: Function {
+            rva: 0xB_0760,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54],
+            rip_relative: &[],
+        },
+        // mov eax, edx; mov eax, [rcx + 4*rax]; ret follows.
+        phase_shift: Function {
+            rva: 0x50E_52E0,
+            entry: &[0x89, 0xD0, 0x8B, 0x04, 0x81],
+            rip_relative: &[],
+        },
+        // push rsi; mov r10d, [rsp + 30h].
+        fade_end: Function {
+            rva: 0xA1_FE20,
+            entry: &[0x56, 0x44, 0x8B, 0x54, 0x24, 0x30],
+            rip_relative: &[],
+        },
+        // push r14, rsi, rdi, rbx.
+        vehicle_set_up: Function {
+            rva: 0x142_6FE0,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53],
+            rip_relative: &[],
+        },
+        model_group: 0x4E9_1330,
+    }),
 }];
 
 /// The title's world detail and density values that the layer scales
@@ -2317,6 +2345,39 @@ pub struct Detail {
     pub ped_density: [Function; 2],
     /// The same for the vehicles: those that drive, and the parked ones.
     pub vehicle_density: [Function; 2],
+}
+
+/// Where the title picks the level of a model by its distance
+/// (`simone_hle::farlod`, `apps/simone` `hooks.rs` `far_lod`).
+#[derive(Debug, Clone, Copy)]
+pub struct FarLod {
+    /// Picks the level: `(out level: *u32, out fade: *i32, model group,
+    /// flags: u32; on the stack: shift: u32, highest level of the model:
+    /// u32, distance: f32, lowest level of the view: u32, force: u8,
+    /// scale: f32)`, no result. The group holds four pointers (a level
+    /// that the model does not have is 0) at +0x50 and the four switch
+    /// distances (f32) at +0x70. `(flags >> shift) & 7` is the rule of the
+    /// phase's group: 7, the distance decides; bit 2 of another value, the
+    /// low two bits are the level; else they are the lowest level. It
+    /// writes only the two results (no state), so a second call is safe.
+    /// Seven callers.
+    pub level: Function,
+    /// `(table, phase: u32) -> u32`: the shift above for a render phase.
+    /// About 520 callers, in all parts of the renderer: a hook must keep
+    /// every register.
+    pub phase_shift: Function,
+    /// Called straight after `level` by four of its callers: `(level:
+    /// *u32, fade: *i32, group, flags: u32; on the stack: phase: u32,
+    /// shift: u32, no step: u8, opacity: u32)`, no result. In the shadow
+    /// phases it ends a fade between two levels with the simpler one.
+    pub fade_end: Function,
+    /// `(vehicle model record, one more argument)`: gives the model group
+    /// its four switch distances, from the base distances of the record
+    /// (f32 at +0x100), the classes and the title's vehicle bias.
+    pub vehicle_set_up: Function,
+    /// Offset in the image of the getter `(model record) -> group`, 0 if
+    /// the model is not loaded.
+    pub model_group: usize,
 }
 
 /// The title's first-person view, which no control of its reaches
@@ -2548,5 +2609,19 @@ mod tests {
         };
         assert_eq!(d.ped_density.map(first), [0x6DD_5880, 0x6DD_5884]);
         assert_eq!(d.vehicle_density.map(first), [0xA4A_7D14, 0xA4A_7D20]);
+    }
+
+    /// The far detail hooks move whole instructions without a RIP-relative
+    /// operand, and as few as the jump needs (the bytes after them can hold
+    /// a branch or its target).
+    #[test]
+    fn the_far_detail_hooks_move_no_address() {
+        for h in HOOKS {
+            let Some(d) = h.far_lod else { continue };
+            for f in [d.level, d.phase_shift, d.fade_end, d.vehicle_set_up] {
+                assert!((5..=6).contains(&f.entry.len()), "{f:x?}");
+                assert!(f.rip_relative.is_empty(), "{f:x?}");
+            }
+        }
     }
 }

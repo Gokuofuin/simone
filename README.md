@@ -27,6 +27,7 @@ The test PC: Ryzen 5 5600 (6 cores), GeForce RTX 4060 8 GB, 32 GB of RAM, Window
 - The first run, on 8 December 2026, made 15 to 27 frames a second.
 - In a run of 22 minutes, the game held 30 for about 70 % of the time.
 - A drive does not hold 60 yet. That is the open work.
+- The build of 28 December 2026 starts sooner. The wait at the menu fell from 22.6 to about 8 seconds, and the longest stop when the world appears fell from 2.3 seconds to about 1 second.
 
 ## The settings that we use
 
@@ -55,7 +56,13 @@ The second group is in `options.ini`, in the folder of the release package. simo
 | `ped_density`, `vehicle_density` | `0.25` | Fewer people and vehicles. If a mission needs them, set `1`. |
 | `cpu_reserve` | `1` | Keeps one processor free for Windows. If you run nothing else, set `0`. |
 
-The Series S mode also uses simpler models for vehicles far away. The start script `bin\launch.ps1` sets this (`vehicle_lod_bias=-0.5`).
+The Series S mode also lowers some detail by itself. The start script `bin\launch.ps1` sets these values:
+
+- Vehicles far away use simpler models (`vehicle_lod_bias=-0.5`).
+- Objects more than 40 m away use simpler models earlier (`SIMONE_FAR_LOD=40:4`).
+- The shadows of moving things near lamps change in every second frame (`SIMONE_SHADOW_HALF=1`).
+
+One setting is in Windows: **turn on Developer Mode**. Open the Start menu and search for "developer settings". The graphics driver then does not compile the shaders a second time in the background. In our tests, that second compile filled the shader memory of the card and ended the game. Without Developer Mode simone also runs, but the driver does this work.
 
 Start the Series S mode with `series-s.cmd`. The Series X mode needs 12 GB of card memory.
 
@@ -71,6 +78,9 @@ Settings alone were not enough. These changes in the code did the most. We measu
 | Only the changed blocks of a buffer go to the card | About 91 % less data sent |
 | The texture memory grows while the card has room | Refused texture requests fell from millions a minute to 0 |
 | Background jobs of the game no longer push in front of the frame | About 1 ms less for each frame |
+| Simpler models past 40 m, and packed values between the shader stages | About 3 ms less card time at a street at night |
+| The driver does not compile the shaders a second time (needs Developer Mode) | About 250 MB less card memory. With a small shader memory, 0 of 4 test runs crashed, and 11 of 12 crashed before. |
+| An index of the finished shaders | The wait at the menu fell from 22.6 to about 8 seconds |
 | Fewer people, fewer vehicles and less far detail (settings) | Processor load from about 7.8 to 6.2 cores |
 
 Some ideas failed. The [development guide](docs/Development_Guide.md) records them too, with the numbers and the reasons.
@@ -105,7 +115,7 @@ To update, unpack the new zip into a new folder and copy your `data\` folder int
 | Textures that arrive late | Set `stream_adapt = on` and texture detail to 1 level down. |
 | A grey or blue pause menu | Set `stream_adapt = off` and `stream_budget = default`. |
 | "memory allocation failed" | Let Windows manage the size of the page file. |
-| The graphics card is lost (exit `-2005270523`) | Keep `gpu_debug = on` and start again. If it comes back, send the logs. |
+| The graphics card is lost (exit `-2005270523`) | Turn on Developer Mode in Windows. On an NVIDIA card, also set the [shader memory](docs/troubleshooting-and-crashes.md). If it comes back, send the logs. |
 
 More answers: [crashes and faults](docs/troubleshooting-and-crashes.md), [questions](docs/faq.md), [controls](docs/controls-and-input.md), [all switches](docs/environment-variables.md).
 

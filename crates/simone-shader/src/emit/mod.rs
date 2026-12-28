@@ -112,6 +112,8 @@ pub mod key;
 mod lower;
 mod made;
 mod own_bits;
+#[cfg(test)]
+mod packed_tests;
 mod rect;
 mod sampler;
 mod shader;
@@ -125,8 +127,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_max_wave, host_uses_wave32, set_host_amd,
-    set_host_max_wave, set_host_rdna2,
+    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_max_wave, host_uses_wave32, packed_outputs,
+    set_host_amd, set_host_barycentrics, set_host_max_wave, set_host_rdna2,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -1285,6 +1287,18 @@ fn psv_interps(
         out.insert(key, e[13]);
     }
     Some(out)
+}
+
+/// Whether the interface the vertex, mesh or pixel program of a console shader container shares
+/// with the program at its other side has 16-bit elements that travel packed on this host
+/// ([`packed_outputs`]): a hand-written replacement with the interface of 32-bit floats then does
+/// not link with the other side's translation.
+pub fn packs_halves(container: &Container) -> bool {
+    // (a vertex program's own inputs count too: one replacement less, never one too many)
+    packed_outputs()
+        && [FourCC::ISG1, FourCC::OSG1, FourCC::PSG1].into_iter().filter_map(|part| container.part(part)).any(
+            |part| signature(part.data).is_ok_and(|elements| elements.iter().any(|e| e.half && e.kind == 0)),
+        )
 }
 
 /// The rows of an `ISG1`/`OSG1` part.

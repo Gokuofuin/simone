@@ -411,6 +411,7 @@ fn translate_program(
 ) -> bool {
     let _zone = simone_tracy::zone!("translate program", "{:?}", p.stage);
     t.programs += 1;
+    let packs = emit::packs_halves(container);
     let mut emitted = false;
     match simone_shader::spill::build(p) {
         Ok(program) => {
@@ -504,7 +505,7 @@ fn translate_program(
                         // As the layer does, our own code in place of
                         // the translation's; the checks below are then of it.
                         let replaced = shader_replace::stage_name(shader.stage)
-                            .and_then(|stage| shader_replace::apply(hash, stage, &mut shader));
+                            .and_then(|stage| shader_replace::apply(hash, stage, packs, &mut shader));
                         if let Some(file) = replaced {
                             t.replaced += 1;
                             if t.list {
@@ -532,7 +533,7 @@ fn translate_program(
     if !emitted && let Some(stage) = shader_replace::stage_name(p.stage) {
         // As the layer does: a replacement with an interface of its own made from the layout.
         let replaced = shader_replace::without_translation(hash, stage, p).and_then(|mut shader| {
-            shader_replace::apply(hash, stage, &mut shader).map(|file| (shader, file))
+            shader_replace::apply(hash, stage, packs, &mut shader).map(|file| (shader, file))
         });
         match replaced {
             Some((shader, file)) => {

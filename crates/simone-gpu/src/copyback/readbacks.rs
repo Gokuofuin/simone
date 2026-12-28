@@ -39,7 +39,7 @@ use crate::host::{Host, HostList};
 use crate::shadow::{Shadow, joined};
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 macro_rules! once {
     ($($arg:tt)*) => {{

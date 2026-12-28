@@ -25,6 +25,28 @@ pub(crate) struct SigElement {
 }
 
 impl SigElement {
+    /// Declares an element of 16-bit halves as it travels with
+    /// [`super::lower::packed_outputs`]: two columns to a dword, the even one in the low
+    /// half, an unsigned integer without interpolation, at the element's own row and first
+    /// column. Every other element stays.
+    ///
+    /// This reads nothing but the element, which is the one rule both sides of a pair can
+    /// keep: a pixel program is translated without its producer, and the title's two
+    /// containers describe an element they share alike (over the 15,042 distinct pipelines
+    /// of a play, each of the 27,106 halves a pixel program declares has its producer's
+    /// type, row and columns). A row does not mix halves and dwords (HLSL packs elements of
+    /// one width to a row), so the row's elements stay of one interpolation mode.
+    pub fn pack_halves(&mut self) {
+        if !self.half || self.kind != 0 {
+            return;
+        }
+        self.half = false;
+        self.comp = 5;
+        self.interp = 1;
+        self.usage = (0..self.cols).filter(|c| self.usage >> c & 1 != 0).fold(0, |u, c| u | 1 << (c / 2));
+        self.cols = self.cols.div_ceil(2);
+    }
+
     fn system_value(&self) -> u32 {
         match self.kind {
             1 => 6,  // vertex id

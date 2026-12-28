@@ -378,6 +378,11 @@ pub(crate) struct Twin {
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+    /// For the shadow map of a local light: what is known of its last
+    /// frames, and the copy it is put back from (`crate::shadowhalf`), made
+    /// at the first use.
+    pub(crate) half: crate::shadowhalf::Map,
+    kept: std::sync::OnceLock<Option<std::sync::Arc<HostTexture>>>,
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
     /// [`twin_plane_resource`]) since they were made: what shaders write a
@@ -385,6 +390,52 @@ pub(crate) struct Twin {
     /// their depth texture that nothing ever asked for.
     #[cfg(feature = "diagnostics")]
     asked: [std::sync::atomic::AtomicBool; 2],
+}
+
+impl Twin {
+    /// The copy that the shadow map `depth`, this twin's texture, is put back
+    /// from (`crate::shadowhalf`): a texture of the same shape in the same
+    /// typeless format, which rests in the copy source state. None where the
+    /// host refused it (said once for each map).
+    pub(crate) fn kept(&self, depth: &HostTexture) -> Option<&std::sync::Arc<HostTexture>> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        self.kept
+            .get_or_init(|| {
+                let host = crate::host::host()?;
+                // SAFETY: a live texture.
+                let mut desc = unsafe { depth.texture.GetDesc() };
+                desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+                desc.Alignment = 0;
+                let heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                };
+                let mut texture: Option<ID3D12Resource> = None;
+                // SAFETY: a description of the host's own; the out pointer is
+                // ours.
+                let made = unsafe {
+                    host.device.CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        None,
+                        &mut texture,
+                    )
+                };
+                if let Err(e) = made {
+                    tracing::warn!(error = %e, "no copy for a shadow map that is held");
+                }
+                let texture = texture?;
+                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+                crate::host::name(&texture, || format!("held shadow map {}x{}", desc.Width, desc.Height));
+                Some(std::sync::Arc::new(HostTexture::own(
+                    texture,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
+                )))
+            })
+            .as_ref()
+    }
 }
 
 impl Drop for Twin {
@@ -576,6 +627,8 @@ fn twin_texture(
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         plane,
+        half: Default::default(),
+        kept: Default::default(),
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     }))
@@ -1919,6 +1972,13 @@ impl HostTexture {
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
         }
+    }
+
+    /// [`HostTexture::new`] in the layout shaders read, for a test on the
+    /// card.
+    #[cfg(test)]
+    pub(crate) fn for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> HostTexture {
+        HostTexture::new(texture, crate::barriers::LAYOUT_SHADER_RESOURCE)
     }
 
     /// A texture of the layer's own that rests in legacy state `rest`

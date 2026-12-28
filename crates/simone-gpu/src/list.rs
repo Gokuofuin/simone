@@ -324,6 +324,7 @@ pub(crate) fn with_state_part(
     if let (None, Some(f)) = (part, f) {
         with_state(this, |host, state| {
             host.note_effect();
+            host.fills_first(crate::twinfill::N::Stores);
             f(host, state)
         });
     }
@@ -347,6 +348,7 @@ pub(crate) fn with_recording_part<R>(
         // (Not made on a host list of its own: `f` was not called.)
         (None, Some(f)) => with_recording(this, |host, state| {
             host.note_effect();
+            host.fills_first(crate::twinfill::N::Stores);
             f(host, state)
         }),
         (None, None) => None,

@@ -108,7 +108,7 @@ pub(crate) fn host_folder(vendor: u32, device: u32, umd: u64) -> String {
 /// and driver ([`host_folder`]). `None` until the host adapter is known
 /// ([`set_host_adapter`]) on native Windows: no entry is then read or
 /// written, which is safe (the pipelines are made without a cache).
-fn entries() -> Option<PathBuf> {
+pub(super) fn entries() -> Option<PathBuf> {
     static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
     if let Some(path) = ENTRIES.get() {
         return Some(path.clone());
@@ -370,7 +370,7 @@ fn path_of(dir: &Path, name: &str) -> PathBuf {
 /// An entry's header: [`TAG`], the blob's length (u64, little-endian) and
 /// the first 16 bytes of its blake3 hash; the blob follows.
 const TAG: &[u8; 8] = b"VICBLOB1";
-const HEADER: usize = 8 + 8 + 16;
+pub(super) const HEADER: usize = 8 + 8 + 16;
 
 fn header(blob: &[u8]) -> [u8; HEADER] {
     let mut header = [0u8; HEADER];
@@ -397,6 +397,32 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     let made = make();
     let (_, passed) = WARMING.replace((false, false));
     (made, passed)
+}
+
+thread_local! {
+    /// The name [`pipeline`] was last asked for on this thread since [`forget_name`], and whether
+    /// one of its samplers' places was this run's own (`super::samplers::places`).
+    static LAST: std::cell::RefCell<(Option<String>, bool)> = const { std::cell::RefCell::new((None, false)) };
+}
+
+/// This thread makes another pipeline: [`last_name`] is of it from here.
+pub(super) fn forget_name() {
+    LAST.with(|l| *l.borrow_mut() = (None, false));
+}
+
+/// The names this thread asks for until [`forget_name`] are this run's own.
+pub(super) fn names_are_this_runs() {
+    LAST.with(|l| l.borrow_mut().1 = true);
+}
+
+/// The name of the pipeline this thread made last (of two asked for, the one without the
+/// rectangles' geometry stage the host refused, `super::host`), for the index
+/// (`super::index`): none if a later run would name it otherwise.
+pub(super) fn last_name() -> Option<String> {
+    LAST.with(|l| {
+        let (name, own) = &*l.borrow();
+        name.clone().filter(|_| !own)
+    })
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on
@@ -570,6 +596,7 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    LAST.with(|l| l.borrow_mut().0 = Some(name.to_owned()));
     if WARMING.get().0 && kind != "compute" && on_disk(name) {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
@@ -728,6 +755,7 @@ fn send(job: Job) -> bool {
                     }
                     Job::Created => {
                         save_created();
+                        super::index::save(super::index::WORTH_A_WRITE);
                         say("a save of the list");
                     }
                 }

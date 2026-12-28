@@ -38,6 +38,7 @@ pub mod cardmem;
 mod hostmem;
 mod residency;
 mod poolheap;
+mod copystock;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -127,6 +128,8 @@ pub mod sharpen;
 mod memory;
 mod minute;
 mod shadow;
+mod shadowhalf;
+pub mod twinfill;
 mod safecopy;
 mod staging;
 #[cfg(feature = "diagnostics")]

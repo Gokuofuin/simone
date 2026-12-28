@@ -306,6 +306,10 @@ pub(crate) struct Shader {
     pub mesh: Option<Mesh>,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
+    /// The 16-bit elements between the stages travel two to a dword
+    /// ([`super::lower::packed_outputs`]): [`Self::finish`] declares them so
+    /// ([`SigElement::pack_halves`]), the code that reads and writes them packs.
+    pub packed: bool,
     /// Dwords of user data the shader reads (0: no user-data buffer).
     pub user_data: u32,
     /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`].
@@ -402,6 +406,7 @@ impl Shader {
             prims: Vec::new(),
             mesh: None,
             geometry: None,
+            packed: false,
             user_data: 0,
             samplers: 0,
             cmp_samplers: 0,
@@ -787,6 +792,63 @@ impl Shader {
         self.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, d0, d1, d2, d3, all, align]);
     }
 
+    /// `x`, the bits of an f32, as an f16 in the low bits, to nearest even: what
+    /// `Lower::f16_bits` makes without `rtz`, with an addition of floats to round (15
+    /// operations for some 35). The value times 4 (past the largest half it is infinity on the
+    /// way: times 2^112, then 2^-110) is added to a power of two whose last place is the last
+    /// place of the half it rounds to, so the sum's low bits are the half's mantissa and what
+    /// carried into its exponent. f32 denormals add nothing, whether the host keeps them or not.
+    pub fn f16_nearest(&mut self, b: usize, x: V) -> V {
+        use super::bitcode::{Bin, Cast, pred};
+        let (i32t, f32t) = (self.t.i32, self.t.f32);
+        let k = |s: &mut Self, v: u32| s.m.i32(v);
+        let magnitude = k(self, 0x7FFF_FFFF);
+        let a = self.m.bin(b, Bin::And, x, magnitude);
+        let f = self.m.cast(b, Cast::Bitcast, a, f32t);
+        let (up, down) = (self.m.f32(0x7780_0000), self.m.f32(0x0880_0000));
+        let scaled = self.m.bin(b, Bin::Mul, f, up);
+        let scaled = self.m.bin(b, Bin::Mul, scaled, down);
+        let (one, exponent, least) = (k(self, 1), k(self, 0xFF00_0000), k(self, 0x7100_0000));
+        let e = self.m.bin(b, Bin::Shl, a, one);
+        let e = self.m.bin(b, Bin::And, e, exponent);
+        // (dx.op 39: UMax)
+        let e = self.op(b, "binary.i32", Attr::ReadNone, i32t, 39, &[e, least]);
+        let e = self.m.bin(b, Bin::LShr, e, one);
+        let places = k(self, 0x0780_0000);
+        let base = self.m.bin(b, Bin::Add, e, places);
+        let base = self.m.cast(b, Cast::Bitcast, base, f32t);
+        let sum = self.m.bin(b, Bin::Add, base, scaled);
+        let sum = self.m.cast(b, Cast::Bitcast, sum, i32t);
+        let (k13, k16) = (k(self, 13), k(self, 16));
+        let (high, low) = (k(self, 0x7C00), k(self, 0xFFF));
+        let r = self.m.bin(b, Bin::LShr, sum, k13);
+        let r = self.m.bin(b, Bin::And, r, high);
+        let mantissa = self.m.bin(b, Bin::And, sum, low);
+        let r = self.m.bin(b, Bin::Add, r, mantissa);
+        // A NaN keeps the top of its payload, quieted.
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.m.cmp(b, pred::IUGT, a, infinity);
+        let payload = self.m.bin(b, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.m.bin(b, Bin::And, payload, low10);
+        let nan = self.m.bin(b, Bin::Or, payload, quiet);
+        let r = self.m.select(b, is_nan, nan, r);
+        let sign = self.m.bin(b, Bin::LShr, x, k16);
+        let bit15 = k(self, 0x8000);
+        let sign = self.m.bin(b, Bin::And, sign, bit15);
+        self.m.bin(b, Bin::Or, r, sign)
+    }
+
+    /// The low (`high` false) or high half of dword `x`, an f16, as an f32.
+    pub fn half_of(&mut self, b: usize, mut x: V, high: bool) -> V {
+        use super::bitcode::Bin;
+        if high {
+            let k16 = self.m.i32(16);
+            x = self.m.bin(b, Bin::LShr, x, k16);
+        }
+        self.op(b, "legacyF16ToF32", Attr::ReadNone, self.t.f32, 131, &[x])
+    }
+
     /// Kills the pixel in `block` when its bit of `mask` (a [`USER_QUAD_MASK`]
     /// dword) is clear: bit `(x & 1) | (y & 1) << 1` of its window position,
     /// read from input element `position` (`SV_Position`, the pixel's
@@ -815,6 +877,11 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        if self.packed {
+            // The lowering keeps the title's columns; only the declaration packs them.
+            let linked = if self.pixel { &mut self.inputs } else { &mut self.outputs };
+            linked.iter_mut().chain(&mut self.prims).for_each(SigElement::pack_halves);
+        }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a

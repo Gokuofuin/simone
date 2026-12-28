@@ -578,6 +578,10 @@ pub(crate) fn landed(queue: usize, marks: &[Mark], t: &[u64]) {
             {
                 report(w);
                 w.restart();
+                crate::shadowhalf::window();
+                crate::twinfill::window();
+                crate::sharpen::window();
+                crate::copyback::backqueue::window();
             }
             let q = &mut w.queues[queue];
             (q.frame, q.started, q.order) = (info.frame, true, 0);

@@ -51,6 +51,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::host::{Host, HostList};
 use crate::resource::HostTexture;
 
+pub(crate) mod backqueue;
 pub mod buffers;
 pub(crate) mod readbacks;
 
@@ -220,13 +221,16 @@ pub(crate) fn mapped(
 /// copy layout and back go into `moved` (by host copy), for the order
 /// between the host queues. The lists of the runs from `with_behind` on go
 /// to the queue in the `ExecuteCommandLists` call of this list
-/// (`readbacks::first_with_behind`).
+/// (`readbacks::first_with_behind`). With `queued` (a submission that is not
+/// waited for) copies of textures may go on the copy queue in place of the
+/// list (`backqueue`): the caller sends what is put there.
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
     with_behind: usize,
     number: u64,
     moved: &mut Vec<usize>,
+    queued: Option<&mut Option<backqueue::Plan>>,
 ) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
@@ -257,19 +261,26 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
+    let plan = queued.is_some().then(|| backqueue::plan(host, &kept)).flatten();
     let list = last.record_behind(|list| {
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
-        buffers::record(list, &kept);
+        buffers::record(list, &kept, plan.as_ref());
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);
     });
     let Some(list) = list else {
         buffers::not_recorded(&kept);
         readbacks::not_recorded(&buffer_copies);
+        if let Some(plan) = plan {
+            plan.drop_unsent();
+        }
         return None;
     };
     readbacks::recorded(last, buffer_copies, frame);
+    if let Some(queued) = queued {
+        *queued = plan;
+    }
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
         last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());

@@ -136,6 +136,7 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
         name.extend((place as u32).to_le_bytes());
         if TITLE.get(place) != Some(&w) {
             name.extend(run().to_le_bytes());
+            super::blobs::names_are_this_runs();
         }
     }
     name

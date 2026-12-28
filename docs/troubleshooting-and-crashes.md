@@ -24,6 +24,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
     & "C:\path\to\Simone\bin\simone.exe" nv-profile --mb 2048
     ```
     *(Use `--mb 1024` on 8 GB cards.)* Verify it applied by running `& "C:\path\to\Simone\bin\simone.exe" nv-profile`.
+  - Turn on **Developer Mode** in Windows (search for "developer settings" in the Start menu). The start script sets `SIMONE_D3D12_BACKGROUND=noprofile`, and Windows accepts it only in this mode. The driver then does not compile the shaders a second time in the background. In tests with 512 MiB, that work ended 11 of 12 runs with this code, and 0 of 4 runs without it.
   - Make sure **Resizable BAR** is enabled in BIOS and Windows **Hardware-Accelerated GPU Scheduling (HAGS)** is on.
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).

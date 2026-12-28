@@ -34,6 +34,14 @@
 //! drawn list, `SIMONE_KEEP_DRAWN`, and the dispatched list), queued ahead of
 //! the rest ([`Queue`]'s first lane). The rest is made after the hold, beside
 //! the title, by fewer workers at a lower priority ([`role`]).
+//!
+//! An entry whose blob the index of an earlier run finds on disk
+//! (`super::index`) is passed over in the hold without a read of its shaders
+//! ([`pass_by_index`]), and worked out as without the index after it, one at a
+//! time beside the title ([`Queue::pop_later`]): its translations are in memory
+//! then for its first draw, and its line in the index is checked. The work on
+//! the list begins when the device is made ([`device_made`]), the hold with the
+//! title's first creation.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -74,6 +82,10 @@ pub(crate) struct Pending {
     lasting: OnceLock<bool>,
     /// The wait budget dropped a draw with it ([`note_budget_drop`]).
     budget_dropped: AtomicBool,
+    /// The list of earlier runs names it ([`list_work`]).
+    listed: AtomicBool,
+    /// The title created it in this run ([`created`]).
+    created: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -100,6 +112,8 @@ impl Pending {
             maker: AtomicUsize::new(0),
             lasting: OnceLock::new(),
             budget_dropped: AtomicBool::new(false),
+            listed: AtomicBool::new(false),
+            created: AtomicBool::new(false),
         }
     }
 
@@ -122,6 +136,8 @@ impl Pending {
             maker: AtomicUsize::new(0),
             lasting: OnceLock::new(),
             budget_dropped: AtomicBool::new(false),
+            listed: AtomicBool::new(false),
+            created: AtomicBool::new(false),
         }
     }
 
@@ -136,10 +152,11 @@ impl Pending {
     /// released, its blob on disk, and stands as not queued again. That
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
-    /// finds the pipeline not queued.
-    fn make(&self) {
+    /// finds the pipeline not queued. What it came to is returned, for the
+    /// hold's line ([`say_hold`]).
+    fn make(&self) -> Part {
         if self.made.get().is_some() {
-            return;
+            return Part::NotMade;
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
@@ -147,8 +164,11 @@ impl Pending {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
-            return;
+            return Part::NotMade;
         }
+        // What the blobs' code notes from here is of this pipeline.
+        super::blobs::forget_name();
+        super::blobs::take_took();
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
@@ -174,6 +194,7 @@ impl Pending {
         let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
+            self.note_name(true);
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -187,10 +208,17 @@ impl Pending {
                 let (lock, done) = &DONE;
                 let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
                 done.notify_all();
-                return;
+                return Part::Hash;
             }
             made = host();
+        } else {
+            self.note_name(made.is_some());
         }
+        let part = match (&made, super::blobs::take_took().no_blob) {
+            (None, _) => Part::NotMade,
+            (Some(_), false) => Part::Loaded,
+            (Some(_), true) => Part::Made,
+        };
         let compute = made.is_some() && self.computes();
         if drawn && made.is_some() {
             KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -226,6 +254,20 @@ impl Pending {
                 shaders = %self.named(),
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
+        }
+        part
+    }
+
+    /// Takes down for the index (`super::index`) the name its blob has, as [`Pending::make`]
+    /// just worked it out on this thread; `has`: it has one on disk or on its way there. (A
+    /// compute pipeline is made at every start and has no line.)
+    fn note_name(&self, has: bool) {
+        if self.computes() {
+            return;
+        }
+        let name = super::blobs::last_name().filter(|_| has);
+        if super::index::note(&self.key, name.as_deref()) {
+            index_was_wrong(self, name.as_deref());
         }
     }
 
@@ -1142,8 +1184,12 @@ static FEEDS: AtomicU64 = AtomicU64::new(0);
 /// first lane has any, not for the rest: that is made beside a world that
 /// advances, for minutes in which a title that stalls would not be ended
 /// by its watchdog (a title thread that waits for one of the rest feeds it,
-/// [`IN_WAIT`]).
+/// [`IN_WAIT`]). Not before the title's first creation: what is queued from
+/// the device's making on ([`device_made`]) holds nothing of the title's up.
 fn queue_feeds() -> bool {
+    if HELD_FROM.get().is_none() {
+        return false;
+    }
     if DRAWN_RELEASED.load(Ordering::Relaxed) {
         FIRST_WAITING.load(Ordering::Relaxed) != 0
     } else {
@@ -1214,7 +1260,8 @@ fn claim(p: &Pending) -> bool {
 /// made" line after it never came).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    p.make();
+    let began = Instant::now();
+    p.make().add(began.elapsed());
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished(p);
@@ -1355,14 +1402,50 @@ fn queue(p: &Arc<Pending>) {
 }
 
 /// At the title's creation of a pipeline: the one with its key, queued for
-/// the workers. The first creation starts the listed ones ([`listed`]).
+/// the workers. The first creation starts the listed ones ([`list_work`], if
+/// the device's making did not: [`device_made`]) and the hold.
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
-    static LISTED: std::sync::Once = std::sync::Once::new();
-    LISTED.call_once(listed);
+    static HELD: std::sync::Once = std::sync::Once::new();
+    HELD.call_once(|| {
+        // (The hold before its beginning: `progress` takes one begun and not held as over.)
+        HOLD.store(list_work(), Ordering::Release);
+        let _ = HELD_FROM.set(Instant::now());
+    });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
+    LAST_CREATED_MS.store(held_ms(), Ordering::Relaxed);
     let p = shared(p);
+    p.created.store(true, Ordering::Relaxed);
     queue(&p);
     p
+}
+
+/// `SIMONE_PIPELINE_EARLY` (default on; `0` or `off`): the work on the listed
+/// pipelines begins when the host device is made and not with the title's
+/// first creation, 2.7 s later in the runs measured, while the upscalers and
+/// the frame generation start.
+fn early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_early(std::env::var("SIMONE_PIPELINE_EARLY").ok().as_deref()))
+}
+
+fn parse_early(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"))
+}
+
+/// The host device is made: the work on the listed pipelines begins
+/// ([`early`]), if pipelines are kept on disk (not in a tool or a test).
+///
+/// Nothing a pipeline is made from changes after this: the device's making
+/// ends with the settings a translation reads (wave widths, barycentrics, the
+/// card), the static samplers' places (`super::samplers::prime`) and the
+/// blobs' folder. What starts beside it on the title's side (the upscalers,
+/// the frame generation) uses the same free-threaded device. Called while the
+/// host is still being handed out: a thread started here that asks for the
+/// host waits until it is, so this must not ask for it itself.
+pub(super) fn device_made() {
+    if super::blobs::dir().is_some() && early() {
+        list_work();
+    }
 }
 
 /// Queues every pipeline the list of earlier runs names
@@ -1381,12 +1464,15 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// says what it draws to. In one run 382 of the 451 pipelines with a
 /// variant drew to the two six-target sets, which 6,924 of the listed
 /// creations do.
-fn listed() {
+fn listed() -> bool {
     // What the hold is for, settled before anything is queued: a creation
     // queues in the first lane or behind it by it ([`start`]).
     hold_drawn();
-    let _ = HELD_FROM.set(Instant::now());
-    HOLD.store(true, Ordering::Relaxed);
+    let _ = WORK_FROM.set(Instant::now());
+    // Read beside the list, before the first worker asks.
+    let _ = std::thread::Builder::new().name("simone-pipeline-index".into()).spawn(|| {
+        super::index::index();
+    });
     let spawned = std::thread::Builder::new().name("simone-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let list = super::created::list();
@@ -1412,6 +1498,7 @@ fn listed() {
             let graphics = listed.graphics();
             let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
+            p.listed.store(true, Ordering::Relaxed);
             queue(&p);
             queued += 1;
             if variant {
@@ -1419,6 +1506,8 @@ fn listed() {
                 variants += 1;
             }
         }
+        LIST_MS.store(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+        LISTED_COUNT.store(queued, Ordering::Relaxed);
         tracing::info!(
             listed = list.len(),
             queued,
@@ -1434,7 +1523,165 @@ fn listed() {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     }
-    progress();
+    progress()
+}
+
+/// Starts the work on the listed pipelines ([`listed`]) once. Whether their progress is
+/// followed, without which the title is not held ([`progress`]).
+fn list_work() -> bool {
+    static PROGRESS: OnceLock<bool> = OnceLock::new();
+    *PROGRESS.get_or_init(listed)
+}
+
+/// When the work on the listed pipelines began ([`list_work`]).
+static WORK_FROM: OnceLock<Instant> = OnceLock::new();
+
+/// How long the list took to read and queue, and the pipelines queued from it.
+static LIST_MS: AtomicU64 = AtomicU64::new(0);
+static LISTED_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// The title's last creation of a pipeline, in milliseconds of [`held_ms`].
+static LAST_CREATED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// What came of a pipeline the workers took ([`Pending::make`]), for [`say_hold`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Part {
+    /// Passed over by the index, its shaders not read ([`pass_by_index`]).
+    Index,
+    /// Passed over by its name, for which its translations were read.
+    Hash,
+    /// Created from its blob.
+    Loaded,
+    /// Compiled.
+    Made,
+    /// Left out, refused, or there already.
+    NotMade,
+}
+
+/// How many came to each [`Part`], and the workers' time for them in ns.
+static PARTS: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+
+impl Part {
+    fn add(self, took: Duration) {
+        let [n, ns] = &PARTS[self as usize];
+        n.fetch_add(1, Ordering::Relaxed);
+        ns.fetch_add(u64::try_from(took.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// How many so far, and their seconds.
+    fn so_far(self) -> (u64, f64) {
+        let [n, ns] = &PARTS[self as usize];
+        (n.load(Ordering::Relaxed), ns.load(Ordering::Relaxed) as f64 / 1e9)
+    }
+}
+
+/// The line of the hold's parts, once it is over: how many pipelines each way of the workers took
+/// and their seconds together (all the workers', so more than the hold's own), what was before the
+/// title's first creation, and the empty queue at the end.
+fn say_hold(held_ms: u64, empty: Duration, unlisted: Option<u64>) {
+    let [index, hash, loaded, made, not_made] =
+        [Part::Index, Part::Hash, Part::Loaded, Part::Made, Part::NotMade].map(Part::so_far);
+    let before = WORK_FROM.get().zip(HELD_FROM.get()).map_or(0, |(work, held)| {
+        held.saturating_duration_since(*work).as_millis() as u64
+    });
+    let s = |part: (u64, f64)| format!("{:.1}", part.1);
+    tracing::info!(
+        held_ms,
+        begun_before_ms = before,
+        list_ms = LIST_MS.load(Ordering::Relaxed),
+        index_ms = super::index::READ_MS.load(Ordering::Relaxed),
+        empty_ms = empty.as_millis() as u64,
+        // (`None`: not counted, the queue stood empty for the whole of `HOLD_EMPTY`.)
+        unlisted = ?unlisted,
+        by_index = index.0,
+        by_hash = hash.0,
+        loaded = loaded.0,
+        made = made.0,
+        not_made = not_made.0,
+        by_index_s = %s(index),
+        by_hash_s = %s(hash),
+        loaded_s = %s(loaded),
+        made_s = %s(made),
+        "pipelines: the hold in parts (the seconds are the workers' together)"
+    );
+}
+
+/// Whether `p` is passed over because the index of an earlier run finds its blob on disk
+/// (`super::index`): it stands as released then, as one passed over by its name does
+/// ([`Pending::make`]), and in the queue's last lane to be worked out after the hold. Only what
+/// would be made for its blob alone: nothing a draw asked for, in this run or an earlier one, and
+/// no compute pipeline.
+fn pass_by_index(p: &Arc<Pending>) -> bool {
+    if p.computes()
+        || p.made.get().is_some()
+        || p.asked.load(Ordering::Relaxed) != u64::MAX
+        || drawn_before(&p.key)
+        || !super::index::index().is_some_and(|index| index.passes(&p.key))
+    {
+        return false;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    // As in `Pending::make`: an ask before this is seen here, one after it finds the pipeline not
+    // queued. So is a wrong line ([`index_was_wrong`]).
+    super::index::trusted() && queue.pass(p)
+}
+
+/// The name of `p` worked out differs from its line in the index: the index is not gone by any
+/// more in this run, and what it passed over is worked out as without it: at once while the title
+/// is held, else in its turn after the hold ([`later_due`]).
+fn index_was_wrong(p: &Pending, name: Option<&str>) {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if !super::index::distrust() {
+        return;
+    }
+    let again = if HOLD.load(Ordering::Relaxed) || HELD_FROM.get().is_none() { queue.requeue_later() } else { 0 };
+    PEAK.fetch_max(WAITING.fetch_add(again, Ordering::Relaxed) + again, Ordering::Relaxed);
+    AVAILABLE.notify_all();
+    drop(queue);
+    tracing::warn!(
+        pipeline = %p.key,
+        name = name.unwrap_or("none"),
+        queued_again = again,
+        "pipeline index: a line names another blob than the pipeline has, the index is not used any more in this run \
+         and is written anew"
+    );
+}
+
+/// Whether what the index passed over is worked out now, beside the title: once the title has its
+/// input, unless `SIMONE_PIPELINE_INDEX=lean` leaves it to the first draws (and no line of the
+/// index was wrong).
+fn later_due() -> bool {
+    HELD_FROM.get().is_some()
+        && !HOLD.load(Ordering::Relaxed)
+        && (super::index::mode() == super::index::Mode::On || !super::index::trusted())
+}
+
+/// The one worker that does it: the last of those that take the rest ([`role`]).
+fn later_worker(workers: usize, background: usize, after_drawn: bool) -> usize {
+    let last = workers.saturating_sub(1);
+    if after_drawn { background.min(last) } else { last }
+}
+
+/// What was worked out after the hold: how many, and of them made (the index was right about the
+/// name, but the blob was gone since).
+static LATER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The last lane is empty: said once, if there was anything in it.
+fn later_over() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let worked_out = LATER[0].load(Ordering::Relaxed);
+    if worked_out == 0 {
+        return;
+    }
+    SAID.call_once(|| {
+        tracing::info!(
+            worked_out,
+            made = LATER[1].load(Ordering::Relaxed),
+            s_since_the_hold_began = held_ms() / 1000,
+            index_right = super::index::trusted(),
+            "pipelines: what the index passed over is worked out, beside the title since it got its input"
+        );
+    });
 }
 
 /// Whether [`listed`] has queued all it had.
@@ -1457,7 +1704,8 @@ static DRAWN_RELEASED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title gets no input yet: from its first creation of a
 /// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
-/// with the listed pipelines queued. The title's menu shows and its world
+/// with the listed pipelines queued, or for less where the list has all the
+/// title creates ([`hold_over`]). The title's menu shows and its world
 /// does not start; the menu's own first batch is created within 4 s of
 /// the first creation (58,003 graphics pipelines), far
 /// faster than the workers make it, so a queue that long empty has no
@@ -1470,6 +1718,68 @@ pub fn holding_input() -> bool {
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
+
+/// With a complete list ([`hold_over`]): the title's first batch is created within 4 s of its
+/// first creation, one after the other.
+const FIRST_BATCH: Duration = Duration::from_secs(4);
+const FIRST_BATCH_QUIET: Duration = Duration::from_secs(1);
+
+/// `SIMONE_PIPELINE_HOLD_EMPTY_MS` (0 to 3000, default 250): how long the queue has to stand empty
+/// at the end of the hold when the list has every pipeline the title created ([`hold_over`]).
+/// 3000: as without a list ([`HOLD_EMPTY`]).
+fn short_empty() -> Duration {
+    static SHORT_EMPTY: OnceLock<Duration> = OnceLock::new();
+    *SHORT_EMPTY.get_or_init(|| parse_short_empty(std::env::var("SIMONE_PIPELINE_HOLD_EMPTY_MS").ok().as_deref()))
+}
+
+fn parse_short_empty(value: Option<&str>) -> Duration {
+    let ms = value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(250);
+    Duration::from_millis(ms).min(HOLD_EMPTY)
+}
+
+/// How the hold stands ([`hold_over`]).
+struct HoldLook {
+    /// The list of earlier runs is queued.
+    listed: bool,
+    /// Since the queue is empty.
+    empty: Duration,
+    /// Since the title's first and since its last creation.
+    began: Duration,
+    quiet: Duration,
+}
+
+/// Whether the hold ends. The empty queue is waited on for the title's creations still to come,
+/// which it makes as fast as it can: with nothing new for [`HOLD_EMPTY`] there are none. Where
+/// every pipeline of the title's first batch was in the list, and so made already, there is
+/// nothing to wait for: the queue has to be empty for `short` then. `complete` says whether it
+/// was (asked last, it looks at every pipeline); the batch counts as created once
+/// [`FIRST_BATCH`] has passed since its first and [`FIRST_BATCH_QUIET`] since its last.
+fn hold_over(look: &HoldLook, short: Duration, complete: impl FnOnce() -> bool) -> bool {
+    // (A queue empty from before the title's first creation says nothing of it.)
+    let empty = look.empty.min(look.began);
+    look.listed
+        && (empty >= HOLD_EMPTY
+            || (empty >= short
+                && short < HOLD_EMPTY
+                && look.began >= FIRST_BATCH
+                && look.quiet >= FIRST_BATCH_QUIET
+                && complete()))
+}
+
+/// The pipelines the title created that the list does not name; `None` without a list (a first
+/// run).
+fn unlisted() -> Option<u64> {
+    if LISTED_COUNT.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    let unlisted = shared
+        .iter()
+        .flat_map(HashMap::values)
+        .filter(|p| p.created.load(Ordering::Relaxed) && !p.listed.load(Ordering::Relaxed))
+        .count();
+    Some(unlisted as u64)
+}
 
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
@@ -1546,7 +1856,9 @@ fn finished(p: &Pending) {
 /// With a `drawn` hold ([`hold_drawn`]) the count and the hold are those of
 /// the first lane ([`FIRST_WAITING`]); what is made after it in the
 /// background is not shown, and said in a line when it is all made.
-fn progress() {
+///
+/// Whether the thread runs: without it the title is not held at all.
+fn progress() -> bool {
     /// A batch smaller than this after the hold is not shown: a handful
     /// made in play would flash the bar.
     const SHOWN_FROM: u64 = 10;
@@ -1559,6 +1871,8 @@ fn progress() {
         let mut shown: Option<(u64, u64)> = None;
         // After a `drawn` hold: when it ended, and all that was finished then.
         let mut background: Option<(Instant, u64)> = None;
+        // The title's pipelines the list lacks: counted again only while there were none.
+        let mut lacking: Option<u64> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             if let Some((since, from)) = background
@@ -1579,20 +1893,34 @@ fn progress() {
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    HOLD.store(false, Ordering::Relaxed);
+                let held = Duration::from_millis(held_ms());
+                let look = HoldLook {
+                    listed: LISTED_QUEUED.load(Ordering::Relaxed),
+                    empty: since.elapsed(),
+                    began: held,
+                    quiet: held.saturating_sub(Duration::from_millis(LAST_CREATED_MS.load(Ordering::Relaxed))),
+                };
+                let complete = || {
+                    if lacking.is_none_or(|n| n == 0) {
+                        lacking = unlisted();
+                    }
+                    lacking == Some(0)
+                };
+                if hold && hold_over(&look, short_empty(), complete) {
+                    {
+                        // Under the queue's lock, then every worker
+                        // looks at its role again ([`next`]).
+                        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                        HOLD.store(false, Ordering::Relaxed);
+                        DRAWN_RELEASED.store(drawn, Ordering::Relaxed);
+                        AVAILABLE.notify_all();
+                    }
+                    let held_ms = held.as_millis() as u64;
                     if drawn {
-                        {
-                            // Under the queue's lock, then every worker
-                            // looks at its role again ([`next`]).
-                            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            DRAWN_RELEASED.store(true, Ordering::Relaxed);
-                            AVAILABLE.notify_all();
-                        }
                         background = Some((Instant::now(), FINISHED.load(Ordering::Relaxed)));
                         tracing::info!(
                             made,
-                            held_ms = held_ms(),
+                            held_ms,
                             made_in_the_background = WAITING.load(Ordering::Relaxed),
                             background_workers = background_workers(),
                             "pipelines: those drawn and dispatched before are made, the title gets its input \
@@ -1601,12 +1929,15 @@ fn progress() {
                     } else {
                         tracing::info!(
                             made,
-                            held_ms = held_ms(),
+                            held_ms,
                             "pipelines: every queued one is made, the title gets its input"
                         );
                     }
+                    say_hold(held_ms, look.empty.min(look.began), lacking);
+                    super::index::save(1);
                 }
-                if !HOLD.load(Ordering::Relaxed) {
+                // (Before the title's first creation the count goes on.)
+                if !HOLD.load(Ordering::Relaxed) && HELD_FROM.get().is_some() {
                     batch_from = done.load(Ordering::Relaxed);
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
@@ -1616,7 +1947,7 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of)) {
+            if HELD_FROM.get().is_some() && (hold || of >= SHOWN_FROM) && shown != Some((made, of)) {
                 shown = Some((made, of));
                 crate::overlay::show_at_top(progress_panel(made, of));
             }
@@ -1624,8 +1955,9 @@ fn progress() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        HOLD.store(false, Ordering::Relaxed);
+        return false;
     }
+    true
 }
 
 /// The progress panel: the count, a bar under it, and what to do meanwhile.
@@ -1747,11 +2079,13 @@ const MAKING: u8 = 3;
 
 /// The workers' queue: what a draw or dispatch asks for, then the first
 /// lane (a `drawn` hold's, [`hold_drawn`]; empty with an `all` hold), then
-/// the rest in the order queued.
+/// the rest in the order queued. Behind them, not queued and counted by
+/// nothing, what the index passed over ([`pass_by_index`]).
 struct Queue {
     first: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    later: VecDeque<Arc<Pending>>,
 }
 
 /// The first entry of `lane` that still stands at `state`, taken off it.
@@ -1765,7 +2099,40 @@ impl Queue {
             first: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            later: VecDeque::new(),
         }
+    }
+
+    /// Passes over `p`, taken by a worker, unless a draw has asked for it: it stands as released,
+    /// its blob on disk, and in the last lane. Whether it did.
+    fn pass(&mut self, p: &Arc<Pending>) -> bool {
+        if p.asked.load(Ordering::Relaxed) != u64::MAX {
+            return false;
+        }
+        p.warmed.store(true, Ordering::Relaxed);
+        p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        self.later.push_back(p.clone());
+        true
+    }
+
+    /// The next of the last lane that no draw asked for since; it is made as one of the rest is
+    /// ([`Pending::make`]).
+    fn pop_later(&mut self) -> Option<Arc<Pending>> {
+        let p = take_at(&mut self.later, NOT_QUEUED)?;
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        Some(p)
+    }
+
+    /// Queues what is in the last lane among the rest, as if never passed over. How many.
+    fn requeue_later(&mut self) -> u64 {
+        let mut again = 0;
+        while let Some(p) = take_at(&mut self.later, NOT_QUEUED) {
+            p.warmed.store(false, Ordering::Relaxed);
+            p.queue_state.store(QUEUED, Ordering::Relaxed);
+            self.queued.push_back(p);
+            again += 1;
+        }
+        again
     }
 
     /// Queues a pipeline (in the first lane if `first`, and counted in it
@@ -1817,7 +2184,8 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            let began = Instant::now();
+            p.make().add(began.elapsed());
         }
         return;
     }
@@ -1840,17 +2208,37 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
+/// What a worker is given ([`next`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    /// Asked for, or of the first lane.
+    Ahead,
+    /// Of the rest.
+    Rest,
+    /// Of what the index passed over: not counted among the queued.
+    Later,
+}
+
 /// The next pipeline worker `index` of `workers` makes ([`role`]), and
-/// whether it is of the rest; `None` when the worker is to end.
-fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
+/// where it is from; `None` when the worker is to end.
+fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, Lane)> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let role = role(index, workers, background_workers(), DRAWN_RELEASED.load(Ordering::Relaxed));
+        let after_drawn = DRAWN_RELEASED.load(Ordering::Relaxed);
+        let role = role(index, workers, background_workers(), after_drawn);
         if role == Role::Leave {
             return None;
         }
-        if let Some(job) = queue.pop(role == Role::Any) {
-            return Some(job);
+        if let Some((p, of_rest)) = queue.pop(role == Role::Any) {
+            return Some((p, if of_rest { Lane::Rest } else { Lane::Ahead }));
+        }
+        if index == later_worker(workers, background_workers(), after_drawn)
+            && later_due()
+        {
+            if let Some(p) = queue.pop_later() {
+                return Some((p, Lane::Later));
+            }
+            later_over();
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -1924,12 +2312,16 @@ fn workers() -> bool {
                     let mut lowest = Some(false);
                     loop {
                         let asked = Instant::now();
-                        let Some((p, of_rest)) = next(i, workers) else {
+                        let Some((p, from)) = next(i, workers) else {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             tracing::debug!(worker = i, "host pipeline workers: one ends after the drawn hold");
                             return;
                         };
-                        let low = of_rest && DRAWN_RELEASED.load(Ordering::Relaxed);
+                        let low = match from {
+                            Lane::Ahead => false,
+                            Lane::Rest => DRAWN_RELEASED.load(Ordering::Relaxed),
+                            Lane::Later => true,
+                        };
                         if WORKER_RAISED.get(i).is_some_and(|r| r.swap(false, Ordering::Relaxed)) {
                             lowest = None;
                         }
@@ -1946,12 +2338,18 @@ fn workers() -> bool {
                         }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
-                        p.make();
+                        let part = if from == Lane::Rest && pass_by_index(&p) { Part::Index } else { p.make() };
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         p.maker.store(0, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+                        if from == Lane::Later {
+                            LATER[0].fetch_add(1, Ordering::Relaxed);
+                            LATER[1].fetch_add(u64::from(part == Part::Made), Ordering::Relaxed);
+                            continue;
+                        }
+                        part.add(began.elapsed());
                         finished(&p);
                     }
                 });
@@ -2164,6 +2562,128 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn switches_of_the_hold_parse() {
+        assert!(parse_early(None) && parse_early(Some("1")) && parse_early(Some("")));
+        assert!(!parse_early(Some("0")) && !parse_early(Some(" OFF ")));
+        let ms = |v| parse_short_empty(v).as_millis();
+        assert_eq!([ms(None), ms(Some("x")), ms(Some(" 500 ")), ms(Some("0"))], [250, 250, 500, 0]);
+        assert_eq!(ms(Some("9000")), HOLD_EMPTY.as_millis());
+    }
+
+    /// The hold's look after `ms`: listed, the queue empty, since the first creation, since the last.
+    fn look(listed: bool, [empty, began, quiet]: [u64; 3]) -> HoldLook {
+        let ms = Duration::from_millis;
+        HoldLook { listed, empty: ms(empty), began: ms(began), quiet: ms(quiet) }
+    }
+
+    #[test]
+    fn a_hold_without_a_complete_list_ends_as_before() {
+        let short = Duration::from_millis(250);
+        // A first run with no list, or a list that lacks one: the queue empty for 3 s, no less.
+        for ms in [[250, 60_000, 60_000], [2_999, 60_000, 2_999]] {
+            assert!(!hold_over(&look(true, ms), short, || false), "{ms:?}");
+        }
+        assert!(hold_over(&look(true, [3_000, 60_000, 0]), short, || false));
+        // Not before the list is queued, whatever the queue.
+        assert!(!hold_over(&look(false, [60_000, 60_000, 60_000]), short, || true));
+        // Empty since before the title's first creation: counted from there.
+        assert!(!hold_over(&look(true, [60_000, 2_999, 2_999]), short, || false));
+        assert!(hold_over(&look(true, [60_000, 3_000, 3_000]), short, || false));
+    }
+
+    #[test]
+    fn a_hold_with_a_complete_list_ends_soon_after_the_first_batch() {
+        let short = Duration::from_millis(250);
+        assert!(hold_over(&look(true, [250, 8_000, 5_000]), short, || true));
+        assert!(!hold_over(&look(true, [249, 8_000, 5_000]), short, || true));
+        // The first batch may still come: too soon after the first creation, or after the last.
+        assert!(!hold_over(&look(true, [2_500, 3_999, 2_500]), short, || true));
+        assert!(!hold_over(&look(true, [2_500, 8_000, 999]), short, || true));
+        // The switch at 3000 is the hold as it was, and the list is not looked at.
+        let never = || panic!("not asked");
+        assert!(!hold_over(&look(true, [2_999, 8_000, 5_000]), HOLD_EMPTY, never));
+    }
+
+    #[test]
+    fn what_the_index_passed_over_waits_in_the_last_lane() {
+        let mut queue = Queue::new();
+        let [a, b, c] = ["a", "b", "c"].map(|n| pending("vertex", n));
+        for p in [&a, &b, &c] {
+            queue.push(p, QUEUED, false);
+        }
+        for _ in 0..3 {
+            let (p, of_rest) = queue.pop(true).unwrap();
+            assert!(of_rest && queue.pass(&p));
+            // As one made and released: the title's creation does not queue it.
+            assert!(p.warmed.load(Ordering::Relaxed));
+            assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        }
+        // Nothing of it is queued work.
+        assert!(queue.pop(true).is_none());
+        // A draw asks for the first: it is taken for the draw, not in its turn.
+        a.asked.store(7, Ordering::Relaxed);
+        assert_eq!(queue.push(&a, REQUESTED, false), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(true).unwrap().0, &a));
+        assert!(Arc::ptr_eq(&queue.pop_later().unwrap(), &b));
+        assert_eq!(b.queue_state.load(Ordering::Relaxed), MAKING);
+        assert!(Arc::ptr_eq(&queue.pop_later().unwrap(), &c));
+        assert!(queue.pop_later().is_none());
+    }
+
+    #[test]
+    fn one_a_draw_asked_for_is_not_passed_over() {
+        let mut queue = Queue::new();
+        let p = pending("vertex", "a");
+        queue.push(&p, QUEUED, false);
+        let (p, _) = queue.pop(true).unwrap();
+        p.asked.store(1, Ordering::Relaxed);
+        assert!(!queue.pass(&p));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+        assert!(!p.warmed.load(Ordering::Relaxed) && queue.later.is_empty());
+    }
+
+    #[test]
+    fn after_a_wrong_line_all_it_passed_over_is_queued_again() {
+        let mut queue = Queue::new();
+        let ps = ["a", "b", "c"].map(|n| pending("vertex", n));
+        for p in &ps {
+            queue.push(p, QUEUED, false);
+            let (p, _) = queue.pop(true).unwrap();
+            assert!(queue.pass(&p));
+        }
+        // One of them is being made for a draw by now.
+        ps[1].queue_state.store(MAKING, Ordering::Relaxed);
+        assert_eq!(queue.requeue_later(), 2);
+        assert!(queue.later.is_empty());
+        for p in [&ps[0], &ps[2]] {
+            assert!(!p.warmed.load(Ordering::Relaxed));
+            assert!(Arc::ptr_eq(&queue.pop(true).unwrap().0, p));
+        }
+        assert!(queue.pop(true).is_none());
+    }
+
+    #[test]
+    fn without_an_index_nothing_is_passed_over() {
+        // (No cache folder in the tests, so no index: the path of a first run.)
+        assert!(!pass_by_index(&pending("vertex", "no index")));
+        assert!(!pass_by_index(&pending("compute", "no index")));
+    }
+
+    #[test]
+    fn one_worker_works_out_what_the_index_passed_over() {
+        assert_eq!(later_worker(7, 2, false), 6);
+        assert_eq!(later_worker(1, 2, false), 0);
+        // After a `drawn` hold: one that still makes the rest.
+        for workers in 1..10 {
+            for background in 1..10 {
+                let one = later_worker(workers, background, true);
+                assert!(one < workers);
+                assert_eq!(role(one, workers, background, true), Role::Any);
+            }
+        }
     }
 
     #[test]

@@ -187,6 +187,11 @@ pub(crate) struct Kept {
     size: u64,
     /// The host texture's subresource 0 in the buffer, at offset 0.
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    /// Each row fills the row pitch: a copy writes every byte.
+    whole: bool,
+    /// The value of the copy queue's fence behind the last copy sent there
+    /// (`super::backqueue`; 0: none was).
+    pub(super) queued: AtomicU64,
     /// The frames the copies in the air were sent in, oldest first.
     in_air: Mutex<VecDeque<u64>>,
     /// The frame the last copy that has run was sent in, plus one (0:
@@ -195,6 +200,44 @@ pub(crate) struct Kept {
     /// The frame the check last judged a read of it in, plus one.
     #[cfg(feature = "diagnostics")]
     checked: AtomicU64,
+}
+
+impl Kept {
+    /// The buffer of one level of rows with no padding, for a test on the
+    /// card, and where it is mapped.
+    #[cfg(test)]
+    pub(super) fn for_test(footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> (Kept, *const u8) {
+        let f = footprint.Footprint;
+        let size = u64::from(f.RowPitch) * u64::from(f.Height);
+        let block = Block::make(size).expect("read-back buffer");
+        let k = Kept {
+            case: Case::WaterTarget,
+            buffer: block.buffer,
+            data: block.data,
+            size: block.size,
+            footprint,
+            whole: true,
+            queued: AtomicU64::new(0),
+            in_air: Mutex::default(),
+            ran_sent: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            checked: AtomicU64::new(0),
+        };
+        let data = k.data as *const u8;
+        (k, data)
+    }
+
+    pub(super) fn whole(&self) -> bool {
+        self.whole
+    }
+
+    pub(super) fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub(super) fn buffer(&self) -> &ID3D12Resource {
+        &self.buffer
+    }
 }
 
 /// An item's block.
@@ -338,6 +381,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     }
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut rows = 0u32;
+    let mut row = 0u64;
     let mut total = 0u64;
     // SAFETY: outputs for one subresource.
     unsafe {
@@ -348,7 +392,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
             0,
             Some(&raw mut footprint),
             Some(&raw mut rows),
-            None,
+            Some(&raw mut row),
             Some(&raw mut total),
         )
     };
@@ -386,6 +430,8 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         data: block.data,
         size: block.size,
         footprint,
+        whole: row == u64::from(footprint.Footprint.RowPitch),
+        queued: AtomicU64::new(0),
         in_air: Mutex::default(),
         ran_sent: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -470,18 +516,25 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
 }
 
 /// Records the copies of `work` ([`written`]) into `list`: each host
-/// texture's subresource 0 into its buffer. The textures are in the copy
-/// source state (`super::behind`'s barriers).
-pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
+/// texture's subresource 0 into its buffer, or into the buffer on the card
+/// that `queued` gives it. The textures are in the copy source state
+/// (`super::behind`'s barriers).
+pub(super) fn record(
+    list: &ID3D12GraphicsCommandList,
+    work: &[(Arc<Kept>, Arc<HostTexture>)],
+    queued: Option<&super::backqueue::Plan>,
+) {
     for (k, copy) in work {
+        let (to, at) = queued.and_then(|plan| plan.place(k)).unwrap_or((&k.buffer, 0));
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, ..k.footprint };
         // SAFETY: an open list; the buffer and the texture are live (the
         // map and the work hold them; a released buffer is retired past
         // this submission).
         unsafe {
             let dst = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&k.buffer),
+                pResource: std::mem::transmute_copy(to),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: k.footprint },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             };
             let src = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&copy.texture),

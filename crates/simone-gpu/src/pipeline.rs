@@ -130,6 +130,8 @@ pub(crate) struct Translated {
     /// Whether it can store to textures through unordered access
     /// ([`stores_images`]); true when its code is not known.
     pub(crate) stores_images: bool,
+    /// Whether it has any image instruction; true when its code is not known.
+    pub(crate) images: bool,
     /// A compute program's thread-group size on the console (`numthreads`;
     /// a host group runs one console group, whatever its own size).
     pub(crate) threads: Option<[u32; 3]>,
@@ -178,7 +180,9 @@ impl Shader {
                 // output.
                 match &mut done {
                     Ok(t) => {
-                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                        let packs = simone_shader::Container::parse(&self.container)
+                            .is_ok_and(|c| simone_shader::emit::packs_halves(&c));
+                        let applied = crate::shader_replace::apply(&self.hash, self.stage, packs, &mut t.host);
                         t.replaced = applied.is_some();
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
@@ -370,6 +374,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores: false,
         stores_by_address: false,
         stores_images: false,
+        images: true,
         threads: None,
         replaced: false,
     }));
@@ -421,6 +426,7 @@ fn native_half(host: simone_shader::emit::HostShader, programs: Vec<simone_shade
     let stores = programs.is_empty() || programs.iter().any(stores);
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
     let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let images = programs.is_empty() || programs.iter().any(images);
     let threads = programs.iter().find_map(|p| match p.io {
         simone_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -435,7 +441,7 @@ fn native_half(host: simone_shader::emit::HostShader, programs: Vec<simone_shade
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated { host, used, stores, stores_by_address, stores_images, images, threads, replaced: false }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -502,6 +508,13 @@ fn stores_images(program: &simone_shader::NativeProgram) -> bool {
     code.iter().any(|i| {
         matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
     })
+}
+
+/// Whether a console program has an image instruction of any kind, or code
+/// that does not decode.
+fn images(program: &simone_shader::NativeProgram) -> bool {
+    use simone_shader::gfx10::{Encoding, decode};
+    decode(&program.code).map_or(true, |code| code.iter().any(|i| matches!(i.encoding, Encoding::Mimg)))
 }
 
 /// Whether a console program can store through a raw address (title
@@ -955,6 +968,7 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 mod created;
 pub(crate) mod host;
+mod index;
 mod make;
 pub(crate) mod release;
 pub(crate) mod samplers;
@@ -982,6 +996,17 @@ pub fn stacks_at_stall(dump: fn()) {
 /// creates, in `dir` (a folder of the cache) across runs.
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
+}
+
+/// The translated shaders are kept in `dir` (`crate::shader_cache`): part of what the index of
+/// the pipelines' blobs is of (`index`).
+pub fn use_translations(dir: std::path::PathBuf) {
+    index::use_translations(dir);
+}
+
+/// The host device is made: the work on the listed pipelines starts (`make::device_made`).
+pub(crate) fn device_made() {
+    make::device_made();
 }
 
 /// The title's watchdog heartbeat is at `at` (`simone_loader::watchdog_heartbeat`):
@@ -1019,6 +1044,7 @@ pub(crate) fn prepare_host() {
 pub fn save_pipeline_cache() {
     blobs::end();
     blobs::save_created();
+    index::save(1);
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).

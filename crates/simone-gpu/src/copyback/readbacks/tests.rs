@@ -70,7 +70,7 @@ impl Drop for Guest {
     }
 }
 
-fn adapter_and_queue(host: &Host) -> ID3D12CommandQueue {
+pub(in crate::copyback) fn adapter_and_queue(host: &Host) -> ID3D12CommandQueue {
     // SAFETY: plain queries and creation on the live D3D12 device.
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
@@ -94,7 +94,7 @@ fn adapter_and_queue(host: &Host) -> ID3D12CommandQueue {
     }
 }
 
-fn upload(host: &Host, bytes: &[u8]) -> ID3D12Resource {
+pub(in crate::copyback) fn upload(host: &Host, bytes: &[u8]) -> ID3D12Resource {
     let (buffer, data) = host
         .upload_buffer(Pool::Upload, bytes.len() as u64)
         .expect("upload buffer");
@@ -106,7 +106,11 @@ fn upload(host: &Host, bytes: &[u8]) -> ID3D12Resource {
     buffer
 }
 
-fn gpu_finished(host: &Host, queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+pub(in crate::copyback) fn gpu_finished(
+    host: &Host,
+    queue: &ID3D12CommandQueue,
+    lists: &[Option<ID3D12CommandList>],
+) {
     // SAFETY: all lists are closed; the caller holds the lists and their
     // resources through the wait. The fence and event stay live for the wait.
     unsafe {
@@ -128,7 +132,7 @@ fn gpu_finished(host: &Host, queue: &ID3D12CommandQueue, lists: &[Option<ID3D12C
 const STATE_FAULT: i32 = 538;
 
 /// One hardware test at a time: they share the device and its messages.
-static HARDWARE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(in crate::copyback) static HARDWARE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The version of the D3D12 runtime in `D3D12\` beside `simone.exe`
 /// (`apps/simone/src/agility.rs`).
@@ -140,7 +144,7 @@ const RUNTIME: u32 = 620;
 /// enhanced barriers: no host. With a `D3D12\D3D12Core.dll` beside the test
 /// program (and `d3d12SDKLayers.dll` for the debug layer) the loader is
 /// told to take that runtime, which needs Windows' developer mode.
-fn hardware_host() -> &'static Host {
+pub(in crate::copyback) fn hardware_host() -> &'static Host {
     static SET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let runtime = SET.get_or_init(|| {
         let file = std::env::current_exe()
@@ -232,7 +236,7 @@ fn run_writes(
     let runs: Vec<_> = lists.iter().collect();
     // Every list goes in the call of the list behind them.
     let behind =
-        copyback::behind(host, &runs, 0, number, &mut Vec::new()).expect("readback commands");
+        copyback::behind(host, &runs, 0, number, &mut Vec::new(), None).expect("readback commands");
     let mut commands: Vec<_> = lists.iter().map(|l| Some(l.list.cast().unwrap())).collect();
     commands.push(Some(behind));
     // What the debug layer stored so far is not of the call below.
@@ -316,7 +320,7 @@ fn compare_full_object(
     locked(rb, true);
     let list = host.new_list().unwrap();
     list.close();
-    let behind = copyback::behind(host, &[&list], 0, number, &mut Vec::new())
+    let behind = copyback::behind(host, &[&list], 0, number, &mut Vec::new(), None)
         .expect("full-object diagnostic compare");
     gpu_finished(
         host,

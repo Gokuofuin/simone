@@ -114,7 +114,7 @@ const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
@@ -403,6 +403,27 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
             flags: 0,
         },
     ]
+}
+
+/// The barriers that take slice `slice` of a depth texture of one mip from
+/// DEPTH_STENCIL_WRITE to where a copy may write it and back
+/// (`crate::host::HostList::shadow_put_back`).
+pub(crate) fn depth_filled(texture: &crate::resource::HostTexture, slice: u32) -> [Texture; 2] {
+    use windows::core::Interface;
+    let resource = texture.texture.as_raw();
+    let (target, copied) = (
+        (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_WRITE),
+        (SYNC_COPY, ACCESS_COPY_DEST, LAYOUT_COPY_DEST),
+    );
+    let one = |from: (u32, u32, u32), to: (u32, u32, u32)| Texture {
+        sync: [from.0, to.0],
+        access: [from.1, to.1],
+        layout: [from.2, to.2],
+        resource,
+        sub: [0, 1, slice, 1, 0, 1],
+        flags: 0,
+    };
+    [one(target, copied), one(copied, target)]
 }
 
 /// A global barrier: sync before and after, access before and after
@@ -1058,7 +1079,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
         }
-        // The twins' copies, those of one direction together (`HostList::twins`).
+        // The twins' copies, those of one direction together (`HostList::twins`),
+        // the needless ones left out (`crate::twinfill`).
+        let fills = crate::twinfill::on();
         let twins = |colour: bool| {
             if read.twins.is_empty() {
                 return;
@@ -1069,8 +1092,18 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 .filter(|t| t.0 == colour)
                 .map(|(_, at, twin, sub)| (&read.copies[*at], twin, *sub))
                 .collect();
-            list.twins(&items, colour);
+            if colour && fills {
+                list.fills_in(&items);
+            } else {
+                list.twins(&items, colour);
+            }
+            if colour && crate::shadowhalf::on() {
+                list.shadows_kept(&items);
+            }
         };
+        if fills {
+            list.fills_named(&read.copies);
+        }
         twins(false);
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]

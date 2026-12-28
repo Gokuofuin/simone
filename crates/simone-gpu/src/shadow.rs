@@ -2101,7 +2101,7 @@ impl Shadow {
         });
         let buffer = match pooled {
             Some(buffer) => buffer,
-            None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+            None => crate::copystock::buffer(start, size)?,
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -2299,7 +2299,7 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let buffer = crate::copystock::buffer(start, size)?;
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5013,6 +5013,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         };
         let bytes = seen.end - key.0;
         // Made with no lock held.
+        let fed = matches!(plan, Plan::Fed(..));
+        let making = std::time::Instant::now();
         let copy = match plan {
             Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
             Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
@@ -5022,6 +5024,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             },
             Plan::Mirrored => Arc::new(mirrored(key.0, bytes)?),
         };
+        // (The fed heap's copy is made once a run and answers many asks.)
+        let storing = std::time::Instant::now();
+        if !fed {
+            crate::copystock::made_here(copy.len.next_multiple_of(1 << 16), storing - making);
+        }
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
         let mut no_memory = false;
@@ -5097,9 +5104,57 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
             }
             note_small(&copy);
+            if !fed {
+                crate::copystock::stored_here(storing.elapsed());
+            }
             return Some(copy);
         }
     }
+}
+
+/// For each of `asks` (address, bytes: the buffers of views the title
+/// wrote) whose copy is not made yet and will be one with a committed buffer
+/// of its own in the card's memory ([`Shadow::uploaded_copy`],
+/// [`Shadow::owned_copy`]): where that copy starts and its size, as
+/// `crate::copystock::buffer` will be asked for them. As [`lookup`] would
+/// decide now; nothing is made or changed. The asks that cannot be told yet
+/// go to `later`.
+pub(crate) fn copies_wanted(asks: &[(u64, u64)], later: &mut Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let mut wanted = Vec::new();
+    let mut owned = Vec::new();
+    {
+        let map = buffers();
+        for &(address, len) in asks {
+            let Some(end) = address.checked_add(len.max(1)) else { continue };
+            if crate::pieces::holds(address, len) || crate::heapfeed::holds(address, len) {
+                continue;
+            }
+            let Some(key) = holding(&map, address, end) else { continue };
+            let entry = &map[&key];
+            if entry.shadow.is_some() {
+                continue;
+            }
+            match &entry.object {
+                Some(object) if object.in_class() => {
+                    wanted.push((object.start as u64, (object.len as u64).next_multiple_of(1 << 16)));
+                }
+                _ if crate::regions::owned(key.0 as usize, (entry.end - key.0) as usize) => {
+                    owned.push((key.0, entry.end - key.0));
+                }
+                _ => {}
+            }
+        }
+    }
+    // With the table let go: this takes the alias pool's lock.
+    for (start, len) in owned {
+        let size = len.next_multiple_of(1 << 16);
+        match crate::poolheap::would_place(start as usize, size) {
+            Some(false) => wanted.push((start, size)),
+            Some(true) => {}
+            None => later.push((start, len)),
+        }
+    }
+    wanted
 }
 
 /// A copy [`lookup`] made and did not store, let go with no lock of the

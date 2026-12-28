@@ -1396,10 +1396,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+        // (`SIMONE_NIS_DIRECT`: DLSS writes a texture of the sharpening
+        // pass, which then writes the output: `crate::sharpen`.)
+        let direct = crate::sharpen::direct(list, out, upscale, ctx.flags & FFX_HDR != 0);
         let result = {
             let _held = lock();
             map.set_resource(c"Color", color);
-            map.set_resource(c"Output", out);
+            map.set_resource(c"Output", direct.as_ref().map_or(out, |d| d.written()));
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
@@ -1426,7 +1429,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            // (A failed evaluation: neither is recorded, and the output is
+            // not written.)
+            match &direct {
+                Some(direct) => direct.sharpen(list, state),
+                None => crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0),
+            }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(

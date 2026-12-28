@@ -161,6 +161,62 @@ pub(super) fn mesh_counts_exact() -> bool {
     })
 }
 
+/// What `SIMONE_PACKED_OUTPUTS` is when it is not set.
+const PACKED_OUTPUTS: bool = false;
+
+/// Whether the host has `SV_Barycentrics` and `GetAttributeAtVertex` ([`set_host_barycentrics`]).
+static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Tells the translator whether the host's pixel programs can read an input per vertex and the
+/// weights to put it together with (`D3D12_OPTIONS3.BarycentricsSupported`): without them
+/// [`packed_outputs`] is off. Said once, before the first translation.
+pub fn set_host_barycentrics(on: bool) {
+    HOST_BARYCENTRICS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`packed_outputs`] as given, whatever the environment says.
+    pub(super) static TEST_PACKED_OUTPUTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `SIMONE_PACKED_OUTPUTS=1` (or `on`; `0` or `off` for not): the 16-bit values a vertex or mesh
+/// program hands the pixel program travel two to a dword, as the console's do, each dword one
+/// unsigned integer without interpolation ([`SigElement::pack_halves`] is the layout, and why
+/// both sides agree on it). The pixel program reads each vertex's dword (`attributeAtVertex`),
+/// takes its half out and weighs the three with `SV_Barycentrics`, as [`Lower::interp`] does for
+/// an input the title weighs itself. Else each half travels as a 32-bit float the host's
+/// interpolators read.
+///
+/// Why: a mesh group's outputs take four bytes for each component the pixel program reads, for
+/// every vertex, and a group whose outputs pass what the card keeps for it waits for the groups
+/// ahead of it. The title's world materials hand over some 40 halves; packed, its mesh
+/// passes took 30 % less time on an RTX 4060 8 GB, in a lab test with changed programs
+/// (docs/Development_Guide.md).
+pub fn packed_outputs() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PACKED_OUTPUTS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let asked = *ON.get_or_init(|| parse_packed_outputs(std::env::var("SIMONE_PACKED_OUTPUTS").ok().as_deref()));
+    packs(asked, HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The packed form needs both: asked for, and a host whose pixel programs can read it.
+pub(super) fn packs(asked: bool, host_barycentrics: bool) -> bool {
+    asked && host_barycentrics
+}
+
+/// `SIMONE_PACKED_OUTPUTS`' value; [`PACKED_OUTPUTS`] when it is unset or unreadable.
+pub(super) fn parse_packed_outputs(value: Option<&str>) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on") => true,
+        Some("0" | "off") => false,
+        _ => PACKED_OUTPUTS,
+    }
+}
+
 /// A mesh group's shared memory, its outputs' included (D3D12: 28 KiB).
 const MESH_GROUP_DWORDS: u32 = 28 * 1024 / 4;
 
@@ -2756,6 +2812,7 @@ impl<'a> Lower<'a> {
             }
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
+        s.packed = packed_outputs();
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
@@ -4263,13 +4320,17 @@ impl<'a> Lower<'a> {
             return Val::Missing("pull-model barycentrics");
         }
         // One element per interpolation mode (the console's own, if its
-        // signature declares one): DXIL allows two.
+        // signature declares one): DXIL allows two, one with perspective
+        // and one without.
+        // shortcut: a program that weighs with two modes of one kind (the
+        // pixel's centre and the centroid) gets the first for both, right
+        // but where a triangle covers some samples of a pixel; the title
+        // has no such program.
         let bary = |e: &SigElement| e.kind == 28;
-        let id = match self
-            .s
-            .inputs
-            .iter()
-            .position(|e| bary(e) && (e.interp == mode || e.usage == 0))
+        let linear = |mode: u8| matches!(mode, 4 | 5 | 7);
+        let at = |found: &dyn Fn(&SigElement) -> bool| self.s.inputs.iter().position(|e| bary(e) && found(e));
+        let id = match at(&|e| e.interp == mode || e.usage == 0)
+            .or_else(|| at(&|e| linear(e.interp) == linear(mode)))
         {
             Some(id) => id,
             None => {
@@ -4299,7 +4360,9 @@ impl<'a> Lower<'a> {
             return Val::Missing("a console barycentrics element without i and j");
         }
         e.row = None;
-        e.interp = mode;
+        if e.usage == 0 {
+            e.interp = mode;
+        }
         self.s.flags |= flags::BARYCENTRICS;
         self.load_any_input(id, index + 1)
     }
@@ -5133,6 +5196,9 @@ impl<'a> Lower<'a> {
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
         let x = self.as_int(f);
+        if self.s.packed && !rtz {
+            return self.s.f16_nearest(c, x);
+        }
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
         let t = self.s.m.bin(c, Bin::LShr, x, k16);
@@ -6397,6 +6463,8 @@ impl<'a> Lower<'a> {
         // never reached: they come down to the lane count when the outputs
         // do not fit.
         use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
+        // (packed halves counted as the 32-bit floats they are otherwise: the declared maxima do
+        // not follow from the packing)
         let (outputs, prims) = (&self.s.outputs, &self.s.prims);
         let fits = |m: super::shader::Mesh| {
             mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
@@ -12761,9 +12829,9 @@ impl<'a> Lower<'a> {
                 ..
             } => {
                 let mode = interp_mode(barycentric).ok_or("pull-model interpolation")?;
-                let eval = if self.per_vertex(attribute.row) {
-                    // The element is read per vertex elsewhere, so it is
-                    // constant: weigh its vertices with SV_Barycentrics.
+                let eval = if self.per_vertex(attribute.row) || self.packed_row(attribute.row) {
+                    // The element is read per vertex elsewhere, or its halves travel
+                    // packed, so it is constant: weigh its vertices with SV_Barycentrics.
                     let mut ij = [None; 2];
                     for (index, w) in ij.iter_mut().enumerate() {
                         let x = match self.barycentric(barycentric, index as u8) {
@@ -12886,6 +12954,11 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     let lo = to_f16(self, f);
                     self.low_half(inst, reg, lo)
+                } else if let Some(x) = matches!(eval, Eval::Mode(1))
+                    .then(|| self.packed_dword(pack2, &packs, attribute.row, attribute.channel))
+                    .flatten()
+                {
+                    x
                 } else if matches!(eval, Eval::Mode(1)) {
                     // The whole dword of a flat input: both halves.
                     let h = 2 * attribute.channel;
@@ -12909,6 +12982,49 @@ impl<'a> Lower<'a> {
         // A pixel interpolates in every lane; guards only hide inactive ones.
         self.write(inst, Reg::V(reg), x, None);
         Ok(())
+    }
+
+    /// Whether the parameter at `row` holds halves that travel packed ([`packed_outputs`]).
+    fn packed_row(&self, row: u8) -> bool {
+        let StageIo::Ps { inputs, .. } = &self.x.native.io else {
+            return false;
+        };
+        self.s.packed && inputs.iter().any(|i| i.row == row && i.fp16)
+    }
+
+    /// The provoking vertex's dword `channel` of the parameter at `row` as it travels, both
+    /// halves at once: where the halves travel packed and the parameter's dword is one of an
+    /// element's (it is wherever the title packs two rows to a dword, `pack2`; a half no element
+    /// holds reads zero).
+    fn packed_dword(&mut self, pack2: bool, packs: &[(u8, Option<u8>)], row: u8, channel: u8) -> Option<V> {
+        if !self.s.packed || !pack2 {
+            return None;
+        }
+        let (r, c) = packed_half(&self.s.inputs, packs, row, 2 * channel)?;
+        let (id, col) = self.find_input(r, c)?;
+        if !self.s.inputs[id].half || !col.is_multiple_of(2) {
+            return None;
+        }
+        let whole = packed_half(&self.s.inputs, packs, row, 2 * channel + 1).is_some();
+        self.s.inputs[id].usage |= if whole { 0b11 } else { 1 } << col;
+        let x = self.flat_dword(id, col / 2);
+        if whole {
+            return Some(x);
+        }
+        let low = self.s.m.i32(0xFFFF);
+        Some(self.s.m.bin(self.cur, Bin::And, x, low))
+    }
+
+    /// Dword `at` of packed input `id`, the provoking vertex's.
+    fn flat_dword(&mut self, id: usize, at: u8) -> V {
+        let args = [
+            self.s.m.i32(id as u32),
+            self.s.m.i32(0),
+            self.s.m.i8(at),
+            self.s.m.undef(self.s.t.i32),
+        ];
+        let entry = self.s.entry;
+        self.s.op(entry, "loadInput.i32", Attr::ReadNone, self.s.t.i32, 4, &args)
     }
 
     /// Whether the program reads attribute row `row` per vertex (an
@@ -12944,12 +13060,22 @@ impl<'a> Lower<'a> {
             Eval::Mode(mode) => mode,
             Eval::Weights { .. } => 1,
         };
+        let packed = self.s.packed && self.s.inputs[id].half;
         let e = &mut self.s.inputs[id];
-        if e.interp != mode && e.usage != 0 {
+        if !packed && e.interp != mode && e.usage != 0 {
             return Err("one input interpolated two ways");
         }
         e.interp = mode;
         let Eval::Weights { p0, i, j } = eval else {
+            if packed {
+                if mode != 1 {
+                    return Err("a packed input the host is to interpolate");
+                }
+                self.s.inputs[id].usage |= 1 << col;
+                let x = self.flat_dword(id, col / 2);
+                let f = self.s.half_of(self.s.entry, x, col % 2 != 0);
+                return Ok(self.s.m.cast(self.s.entry, Cast::Bitcast, f, self.s.t.i32));
+            }
             return match self.load_any_input(id, col) {
                 Val::I32(x) => Ok(x),
                 _ => Err("an input"),
@@ -12974,9 +13100,10 @@ impl<'a> Lower<'a> {
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
     fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+        let packed = self.s.packed && self.s.inputs[id].half;
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
-        let int = e.comp != 9;
+        let int = e.comp != 9 || packed;
         let (ty, suffix) = if int {
             (self.s.t.i32, ".i32")
         } else {
@@ -12987,7 +13114,7 @@ impl<'a> Lower<'a> {
         let args = [
             self.s.m.i32(id as u32),
             self.s.m.i32(0),
-            self.s.m.i8(col),
+            self.s.m.i8(if packed { col / 2 } else { col }),
             self.s.m.i8(k),
         ];
         let v = self.s.op(
@@ -12998,7 +13125,9 @@ impl<'a> Lower<'a> {
             137,
             &args,
         );
-        if int {
+        if packed {
+            self.s.half_of(entry, v, !col.is_multiple_of(2))
+        } else if int {
             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
         } else {
             v
@@ -14616,6 +14745,31 @@ impl<'a> Lower<'a> {
         {
             return Err("a 16-bit output the stage data does not mark");
         }
+        // Halves that travel packed: each dword's two, as (exported value, high half).
+        type Halves = [Option<(Value, bool)>; 2];
+        let mut dwords: BTreeMap<(usize, u8), Halves> = BTreeMap::new();
+        if self.s.packed {
+            let elements = elements(self, primitive);
+            stores.retain(|&(id, col, value, half)| {
+                let Some(high) = half.filter(|_| elements[id].half) else {
+                    return true;
+                };
+                dwords.entry((id, col / 2)).or_default()[usize::from(col % 2)] = Some((value, high));
+                false
+            });
+            // One export has to hold a dword whole: the host writes no half of one.
+            let split = dwords.iter().any(|(&(id, at), halves)| {
+                halves.iter().zip([2 * at, 2 * at + 1]).any(|(h, col)| h.is_none() && col < elements[id].cols)
+            });
+            let elsewhere = |l: &Self| {
+                l.x.io.exports.iter().any(|o| {
+                    o.target == e.target && (0..4).any(|ch| o.values[ch].is_some() && e.values[ch].is_none())
+                })
+            };
+            if split && elsewhere(self) {
+                return Err("the halves of one dword in two exports");
+            }
+        }
         // A mesh lane writes its own vertex or primitive, where it exports.
         let at = if mesh {
             let flat = self.mesh_thread();
@@ -14648,6 +14802,39 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        for ((id, at), halves) in dwords {
+            let c = self.cur;
+            let x = match halves {
+                // As the title packed them.
+                [Some((v, false)), Some((w, true))] if v == w => self.i32_of(v)?,
+                [lo, hi] => {
+                    let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+                    let mut x = self.s.m.i32(0);
+                    if let Some((v, high)) = lo {
+                        x = self.i32_of(v)?;
+                        x = if high { self.s.m.bin(c, Bin::LShr, x, k16) } else { self.s.m.bin(c, Bin::And, x, low) };
+                    }
+                    if let Some((w, high)) = hi {
+                        let mut y = self.i32_of(w)?;
+                        if high {
+                            y = self.s.m.bin(c, Bin::LShr, y, k16);
+                        }
+                        let y = self.s.m.bin(c, Bin::Shl, y, k16);
+                        x = self.s.m.bin(c, Bin::Or, x, y);
+                    }
+                    x
+                }
+            };
+            let el = &mut elements(self, primitive)[id];
+            for (k, h) in halves.iter().enumerate() {
+                el.usage |= u8::from(h.is_some()) << (2 * at + k as u8);
+            }
+            let mut args = vec![self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(at), x];
+            if mesh {
+                args.push(self.mesh_thread());
+            }
+            self.s.op(c, &format!("{name}.i32"), Attr::NoUnwind, self.s.t.void, opcode, &args);
+        }
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {

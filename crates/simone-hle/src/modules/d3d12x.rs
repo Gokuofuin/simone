@@ -38,6 +38,7 @@ fn host_gpu_failed(what: &str) -> ! {
 /// (`pipelines`).
 pub fn use_shader_cache(dir: std::path::PathBuf) {
     simone_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
+    simone_gpu::pipeline::use_translations(dir.clone());
     simone_gpu::shader_cache::use_shader_cache(dir);
 }
 

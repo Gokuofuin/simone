@@ -175,7 +175,7 @@ fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate:
 
 /// Keeps `copy`, closed and sent ahead of submission `number` on the copy
 /// queue ([`COPY_LISTS`]).
-fn keep_copy(number: u64, (lease, list): Small) {
+pub(crate) fn keep_copy(number: u64, (lease, list): Small) {
     lease.closed();
     COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
 }
@@ -1943,7 +1943,11 @@ fn vkd3d_reports_faults() -> Option<String> {
 pub(crate) fn host() -> Option<&'static Host> {
     static HOST: OnceLock<Option<Host>> = OnceLock::new();
     HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
+        Ok(host) => {
+            // (Its threads get the host once this returns.)
+            crate::pipeline::device_made();
+            Some(host)
+        }
         Err(e) => {
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
             None
@@ -2050,6 +2054,19 @@ fn create() -> windows::core::Result<Host> {
         // 8 %), which are on the frame's path. `fast` did not end the work
         // sooner (1.2 processors three minutes into the world).
         set_background_work(&device, background_work());
+        // Whether pixel programs can weigh their inputs' vertices themselves: the 16-bit outputs
+        // between the stages travel packed only then (`simone_shader::emit::packed_outputs`).
+        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        let barycentrics = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+            .is_ok()
+            && o3.BarycentricsSupported.as_bool();
+        simone_shader::emit::set_host_barycentrics(barycentrics);
+        tracing::info!(
+            barycentrics,
+            packed_outputs = simone_shader::emit::packed_outputs(),
+            "host device: 16-bit outputs between the stages (SIMONE_PACKED_OUTPUTS)"
+        );
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -2349,6 +2366,8 @@ pub(crate) struct HostList {
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
+    /// The fills of twins that wait in this list (`crate::twinfill`).
+    pub(crate) fills: crate::twinfill::OnList,
     /// The pass that draws a depth plane's twin into the plane was
     /// recorded and left the list with its own heap, graphics root
     /// signature, pipeline, target, viewport, scissor and topology
@@ -4823,6 +4842,9 @@ struct Sent {
     /// signalled on that queue's fence behind them.
     queue: usize,
     fence: u64,
+    /// The value of the copies back's own queue behind its copies there
+    /// (`crate::copyback::backqueue`; 0: it has none).
+    copies_back: u64,
     card: Option<CardPlan>,
     back: Vec<Declared>,
     /// Ranges its card copies wrote from other copies ([`Closed`]).
@@ -4852,6 +4874,8 @@ struct Flight {
     /// signalled on that queue's fence behind them.
     queue: usize,
     fence: u64,
+    /// As [`Sent`]'s: it is landed once these have run too.
+    copies_back: u64,
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
     card: Option<CardPlan>,
@@ -6507,7 +6531,25 @@ fn relay_worker() {
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+                    let (queue, target) = fences[0].unwrap_or((crate::queues::GRAPHICS, 0));
+                    break Err((Some(queue), target));
+                }
+                // Of those, up to the first whose copies back on their own
+                // queue have not run (`crate::copyback::backqueue`): the
+                // title is told nothing before its bytes are there.
+                let copies = |item: &Late| match item {
+                    Late::Run(flight) => flight.copies_back,
+                    _ => 0,
+                };
+                let n = if line.line[..n].iter().all(|item| copies(item) == 0) {
+                    n
+                } else {
+                    let done = crate::copyback::backqueue::completed();
+                    let flights = line.line[..n].iter().map(copies);
+                    crate::copyback::backqueue::held(flights, done).unwrap_or(n)
+                };
+                if n == 0 {
+                    break Err((None, copies(&line.line[0])));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -6526,15 +6568,18 @@ fn relay_worker() {
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
-                let waited = unsafe {
-                    host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
-                    })
+                let asked = match queue {
+                    Some(queue) => unsafe { host.fences[queue].SetEventOnCompletion(target, event) },
+                    None => crate::copyback::backqueue::when(target, event),
                 };
-                if waited.is_err() {
+                if asked.map(|()| wait_card(event, "the relay")).is_err() {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let us = waiting.elapsed().as_micros() as u64;
+                if queue.is_none() {
+                    crate::copyback::backqueue::waited(us);
+                }
+                RELAY_STATS[2].fetch_add(us, Ordering::Relaxed);
             }
         }
     }
@@ -7172,6 +7217,7 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 effect: std::sync::atomic::AtomicBool::new(false),
                 twins: Mutex::default(),
+                fills: Default::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -7579,7 +7625,7 @@ impl Host {
     /// A list of the copy queue's for [`Host::copy_send`], open on one of
     /// this thread's copy allocators: one whose submission has finished, or
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
-    fn copy_list(&self) -> Option<Small> {
+    pub(crate) fn copy_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
         let mut dropped_leases = Vec::new();
         let kept = {
@@ -10073,6 +10119,7 @@ impl Host {
                 number: sent.number,
                 queue: sent.queue,
                 fence: sent.fence,
+                copies_back: sent.copies_back,
                 lists,
                 order,
                 card: sent.card,
@@ -10164,6 +10211,7 @@ impl Host {
                 number,
                 queue: sent.queue,
                 fence: sent.fence,
+                copies_back: sent.copies_back,
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: sent.card,
@@ -10528,6 +10576,7 @@ impl Host {
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
+        let mut queued_back = None;
         if !own {
             // The runs whose lists go to the queue in the call of the list
             // behind them: those of the group still open (a run that ends
@@ -10539,8 +10588,14 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let with_behind =
                 if !late && timing() { runs.len().saturating_sub(1) } else { with_behind };
-            let behind =
-                crate::copyback::behind(self, runs, with_behind, this_submission, &mut noted.moves);
+            let behind = crate::copyback::behind(
+                self,
+                runs,
+                with_behind,
+                this_submission,
+                &mut noted.moves,
+                late.then_some(&mut queued_back),
+            );
             if let Some(behind) = behind {
                 lists.push(Some(behind));
             }
@@ -10705,6 +10760,12 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            // The textures' copies that go to the CPU on a queue of their
+            // own, behind this submission.
+            let copies_back = queued_back.take().map_or(0, |plan| {
+                let ours = &self.fences[queue];
+                crate::copyback::backqueue::send(self, this_submission, ours, fence, plan)
+            });
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
             let backs: Vec<(usize, usize)> = runs
@@ -10738,6 +10799,7 @@ impl Host {
                 number: this_submission,
                 queue,
                 fence,
+                copies_back,
                 card,
                 back,
                 closed,
@@ -11315,6 +11377,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.fills_first(crate::twinfill::N::Close);
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -11428,6 +11491,7 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.effect.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.fills.clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipeline_keys.clear();
@@ -11466,6 +11530,9 @@ impl HostList {
     /// first ([`Named::last`]).
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+        if self.fills_wait() {
+            self.fills_used(copy);
+        }
         let legal = legal_for(copy.flags(), wanted);
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
@@ -11522,6 +11589,13 @@ impl HostList {
     /// (`crate::draw`'s `Seen`).
     pub(crate) fn texture_writes(&self) -> u64 {
         self.texture_writes.load(Ordering::Relaxed)
+    }
+
+    /// What draws noted of their uses in this list stands no longer: each
+    /// tells [`HostList::uses`] again.
+    pub(crate) fn uses_anew(&self) {
+        self.uses_changed.fetch_add(1, Ordering::Relaxed);
+        self.texture_writes.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:
@@ -11586,7 +11660,7 @@ impl HostList {
     /// `wanted`: moved there from the state the list has it in, its resting
     /// state where that holds the use. [`HostList::own_back`] brings it
     /// back before the list closes, so every list finds it resting.
-    fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+    pub(crate) fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         self.own_use_all(&[copy], wanted);
     }
 
@@ -11769,6 +11843,83 @@ impl HostList {
                 self.plane_out(depth, twin);
             }
         }
+    }
+
+    /// Behind a barrier call of the title's that takes the depth textures of
+    /// `items` into UNORDERED_ACCESS: a copy of each light's shadow map that
+    /// this frame will hold (`crate::shadowhalf`), as the last frame left
+    /// it, ahead of the program that writes the map anew. The depth textures
+    /// are in the common layout here, as for [`HostList::twins`].
+    pub(crate) fn shadows_kept(
+        &self,
+        items: &[(
+            &std::sync::Arc<crate::resource::HostTexture>,
+            &std::sync::Arc<crate::resource::Twin>,
+            [u32; 6],
+        )],
+    ) {
+        const COPY_DEST: u32 = 0x400;
+        const COPY_SOURCE: u32 = 0x800;
+        let (frame, holds) = crate::shadowhalf::now();
+        let kept: Vec<_> = items
+            .iter()
+            .filter(|&&(depth, twin, sub)| {
+                sub == crate::barriers::WHOLE
+                    && crate::shadowhalf::takes(depth.shape(), twin.through.is_some())
+                    && twin.half.entered(frame, holds)
+            })
+            .filter_map(|&(depth, twin, _)| Some((depth, twin, twin.kept(depth)?)))
+            .collect();
+        if kept.is_empty() {
+            return;
+        }
+        crate::cardzones::own(self, "layer: held shadow maps");
+        let copies: Vec<_> = kept.iter().map(|&(_, _, copy)| copy).collect();
+        self.own_use_all(&copies, COPY_DEST);
+        for &(depth, twin, copy) in &kept {
+            self.holds_twin(twin);
+            // SAFETY: an open list and two live textures of one shape and
+            // format family, each where a copy may use it.
+            unsafe { self.list.CopyResource(&copy.texture, &depth.texture) };
+        }
+        self.own_use_all(&copies, COPY_SOURCE);
+    }
+
+    /// At the first draw left out of a held shadow map: its slices `faces`
+    /// put back from the copy [`HostList::shadows_kept`] made. The map is
+    /// the list's depth target, in DEPTH_STENCIL_WRITE before and after.
+    pub(crate) fn shadow_put_back(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        faces: &[u32],
+    ) {
+        let Some(copy) = twin.kept(depth) else { return };
+        crate::cardzones::own(self, "layer: held shadow maps");
+        self.holds_twin(twin);
+        let (there, back): (Vec<_>, Vec<_>) = faces
+            .iter()
+            .map(|&face| crate::barriers::depth_filled(depth, face).into())
+            .unzip();
+        let at = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: index,
+            },
+        };
+        crate::barriers::record_textures(&self.list, &there);
+        for &face in faces {
+            // SAFETY: an open list and two live textures of one shape and one
+            // mip, the copy in its resting state (COPY_SOURCE), the slice in
+            // COPY_DEST by the barriers above.
+            unsafe {
+                self.list
+                    .CopyTextureRegion(&at(&depth.texture, face), 0, 0, 0, &at(&copy.texture, face), None)
+            };
+        }
+        crate::barriers::record_textures(&self.list, &back);
     }
 
     /// Behind a barrier of the title's that takes the subresources `sub`
@@ -14239,6 +14390,8 @@ impl Meter {
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         crate::order::frame();
+        crate::shadowhalf::frame();
+        crate::twinfill::frame();
         crate::upblocks::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {

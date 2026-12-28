@@ -179,6 +179,23 @@ pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
     found
 }
 
+/// Whether [`buffer`] would place such a copy in the pool's heap, with
+/// nothing laid out and nothing counted. `None` while the pool has no layout
+/// for what it is now: that is not known yet.
+pub(crate) fn would_place(address: usize, size: u64) -> Option<bool> {
+    let Some(range) = crate::regions::pool_range_of(address) else { return Some(false) };
+    if !crate::cardmem::share_pool() {
+        return Some(false);
+    }
+    let placement = crate::regions::pool_placements();
+    let g = state();
+    let Some(s) = g.as_ref() else { return Some(false) };
+    match s.layouts.iter().find(|l| l.range == range && l.placement == placement) {
+        Some(layout) => Some(layout.places.get(&address).is_some_and(|p| same(&p.desc, &buffer_desc(size)))),
+        None => s.refused.contains(&(range.0, range.1, placement)).then_some(false),
+    }
+}
+
 /// A placement the host refused: the caller made the copy on its own.
 pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
